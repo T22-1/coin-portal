@@ -23,11 +23,25 @@
   <h3 style="margin:0 0 10px 0;">Items in batch</h3>
   <form method="post" action="/sale/complete/">
     {% csrf_token %}
-    <div class="row" style="align-items:center;">
-      <div style="flex:1;">
-        <input name="venue" placeholder="Venue (show / wholesale / IG / etc.)" />
+    <div class="row" style="align-items:flex-end;">
+      <div style="flex:1 1 220px;">
+        <label class="small" for="store_id">Store or sales channel</label>
+        <select id="store_id" name="store_id"><option value="">Unassigned / other</option>{% for store in stores %}<option value="{{ store.id }}">{{ store.name }}</option>{% endfor %}</select>
+      </div>
+      <div style="flex:1 1 220px;">
+        <label class="small" for="venue">Venue or customer</label>
+        <input id="venue" name="venue" placeholder="Optional note or wholesale customer" />
+      </div>
+      <div style="flex:1 1 180px;">
+        <label class="small" for="external_order_id">Order number</label>
+        <input id="external_order_id" name="external_order_id" placeholder="eBay or external order ID" />
       </div>
       <button class="btn" type="submit">Complete Sale</button>
+    </div>
+    <div class="row" style="margin-top:10px;">
+      <label style="flex:1 1 160px;">Marketplace fees<input name="marketplace_fees" inputmode="decimal" placeholder="0.00"></label>
+      <label style="flex:1 1 160px;">Shipping charged<input name="shipping_charged" inputmode="decimal" placeholder="0.00"></label>
+      <label style="flex:1 1 160px;">Sales tax<input name="sales_tax" inputmode="decimal" placeholder="0.00"></label>
     </div>
 
     <table style="margin-top:12px;">

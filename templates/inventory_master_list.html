@@ -65,7 +65,17 @@
         {% endfor %}
       </select>
     </div>
+    <div style="flex:1 1 220px;">
+      <label class="small" for="store_id">Store or show</label>
+      <select id="store_id" name="store_id">
+        <option value="">Choose a store</option>
+        {% for store in stores %}
+        <option value="{{ store.id }}">{{ store.name }} · {{ store.get_store_type_display }}</option>
+        {% endfor %}
+      </select>
+    </div>
     <button class="btn" type="submit" name="bulk_action" value="submission">Add Selected to Submission</button>
+    <button class="btn" type="submit" name="bulk_action" value="store">List Selected in Store</button>
     <button class="btn2" type="submit" name="bulk_action" value="sale">Add Selected to Sale Batch</button>
   </form>
   <div class="small" style="margin-top:8px;">Select coins or tubes below, then choose one action.</div>
@@ -160,6 +170,7 @@
   </div>
   <table style="margin-top:10px;">
     <tr>
+      <th><input class="select-all" type="checkbox" aria-label="Select all products"></th>
       <th>ID</th>
       <th>Name</th>
       <th>SKU</th>
@@ -170,6 +181,7 @@
     </tr>
     {% for product in products %}
     <tr>
+      <td><input form="inventory-bulk-form" type="checkbox" name="selected_records" value="product:{{ product.internal_id }}" aria-label="Select {{ product.internal_id }}"></td>
       <td>{{ product.internal_id }}</td>
       <td>{{ product.name }}</td>
       <td>{{ product.sku }}</td>
@@ -180,7 +192,7 @@
     </tr>
     {% empty %}
     <tr>
-      <td colspan="7" class="small">No products matched.</td>
+      <td colspan="8" class="small">No products matched.</td>
     </tr>
     {% endfor %}
   </table>

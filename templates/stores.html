@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="row" style="justify-content:space-between; align-items:center;">
+  <div><h1 style="margin:0;">Stores</h1><div class="small">Wholesale, shows, eBay accounts, and direct sales share one inventory.</div></div>
+  <a class="btn2" href="{% url 'inventory_master_list' %}">Open Inventory</a>
+</div>
+
+<div class="store-summary" aria-label="Store summary">
+  <div><strong>{{ active_store_count }}</strong><span>Active stores</span></div>
+  <div><strong>{{ active_listing_count }}</strong><span>Active listings</span></div>
+  <div><strong>${{ gross_sales|floatformat:2 }}</strong><span>Recorded gross sales</span></div>
+</div>
+
+<section class="card">
+  <div class="row" style="justify-content:space-between; align-items:center;"><h2 style="margin:0;">Sales Channels</h2><span class="small">{{ stores|length }} total</span></div>
+  <table style="margin-top:12px;">
+    <thead><tr><th>Store</th><th>Type</th><th>Listings</th><th>Sales</th><th>Gross</th><th>Connection</th><th>Status</th></tr></thead>
+    <tbody>
+      {% for store in stores %}
+      <tr>
+        <td><a href="{% url 'store_detail' store.slug %}"><strong>{{ store.name }}</strong></a>{% if store.event_start %}<div class="small">{{ store.event_start }}{% if store.event_end %} – {{ store.event_end }}{% endif %}</div>{% endif %}</td>
+        <td>{{ store.get_store_type_display }}</td>
+        <td>{{ store.active_listing_count }}</td>
+        <td>{{ store.sale_count }}</td>
+        <td>${{ store.gross_sales|floatformat:2 }}</td>
+        <td>{{ store.get_connection_status_display }}</td>
+        <td>{% if store.active %}<span class="status-ok">Active</span>{% else %}<span class="small">Inactive</span>{% endif %}</td>
+      </tr>
+      {% empty %}<tr><td colspan="7" class="small">No stores yet. Add the first sales channel below.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2 style="margin-top:0;">Add Store or Show</h2>
+  <form method="post" action="{% url 'store_create' %}">
+    {% csrf_token %}
+    <div class="store-form-grid">
+      <label>Name<input name="name" required maxlength="160" placeholder="eBay Coins Store or FUN Show 2027"></label>
+      <label>Type<select name="store_type">{% for value,label in store_types %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+      <label>Physical location<input name="location" maxlength="120" placeholder="Warehouse, booth, or case"></label>
+      <label>Account / store ID<input name="external_account_id" maxlength="160" placeholder="Optional eBay account name"></label>
+      <label>Start date<input type="date" name="event_start"></label>
+      <label>End date<input type="date" name="event_end"></label>
+      <label class="wide">Marketplace URL<input type="url" name="marketplace_url" placeholder="https://www.ebay.com/str/..."></label>
+      <label class="wide">Notes<textarea name="notes" rows="2" placeholder="Optional operating notes"></textarea></label>
+    </div>
+    <button class="btn" type="submit" style="margin-top:12px;">Create Store</button>
+  </form>
+</section>
+
+<style>
+  .store-summary{display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid var(--border);border-bottom:1px solid var(--border);margin:18px 0;padding:14px 0}
+  .store-summary div{padding:4px 18px;border-right:1px solid var(--border)}.store-summary div:first-child{padding-left:0}.store-summary div:last-child{border-right:0}
+  .store-summary strong,.store-summary span{display:block}.store-summary strong{font-size:22px}.store-summary span{color:var(--muted);font-size:13px}
+  .store-form-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.store-form-grid .wide{grid-column:span 3}.status-ok{color:var(--success);font-weight:700}
+  @media(max-width:760px){.store-summary{grid-template-columns:1fr}.store-summary div{border-right:0;border-bottom:1px solid var(--border);padding:10px 0}.store-summary div:last-child{border-bottom:0}.store-form-grid{grid-template-columns:1fr}.store-form-grid .wide{grid-column:auto}}
+</style>
+{% endblock %}

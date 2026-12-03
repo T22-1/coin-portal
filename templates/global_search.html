@@ -5,7 +5,7 @@
   {% if global_query %}
     <div class="small">{{ result_count }} result{{ result_count|pluralize }} for <strong style="color:var(--text);">{{ global_query }}</strong></div>
   {% else %}
-    <div class="small">Enter a SKU or identifier above to search inventory, tubes, products, submissions, incoming purchases, and sales together.</div>
+    <div class="small">Enter a SKU or identifier above to search inventory, tubes, products, stores, listings, submissions, incoming purchases, and sales together.</div>
   {% endif %}
 </div>
 
@@ -13,6 +13,20 @@
 <div class="card">
   <h3 style="margin:0 0 6px;">No matches found</h3>
   <div class="small">Check the SKU or ID and try again. Partial values work too.</div>
+</div>
+{% endif %}
+
+{% if stores %}
+<div class="card">
+  <h3 style="margin:0 0 10px;">Stores &amp; Shows <span class="small">({{ stores|length }})</span></h3>
+  <table><tr><th>Store</th><th>Type</th><th>Account</th><th>Status</th><th></th></tr>{% for store in stores %}<tr><td><strong>{{ store.name }}</strong></td><td>{{ store.get_store_type_display }}</td><td>{{ store.external_account_id }}</td><td>{% if store.active %}Active{% else %}Inactive{% endif %}</td><td><a class="btn2" href="{% url 'store_detail' store.slug %}">Open</a></td></tr>{% endfor %}</table>
+</div>
+{% endif %}
+
+{% if store_listings %}
+<div class="card">
+  <h3 style="margin:0 0 10px;">Store Listings <span class="small">({{ store_listings|length }})</span></h3>
+  <table><tr><th>Store</th><th>Inventory</th><th>Store SKU</th><th>External ID</th><th>Price</th><th>Status</th><th></th></tr>{% for listing in store_listings %}<tr><td>{{ listing.store.name }}</td><td><strong>{{ listing.record_code }}</strong><div class="small">{{ listing.record_description }}</div></td><td>{{ listing.channel_sku }}</td><td>{{ listing.external_listing_id }}</td><td>{% if listing.price %}${{ listing.price }}{% endif %}</td><td>{{ listing.get_status_display }}</td><td><a class="btn2" href="{% url 'store_detail' listing.store.slug %}">Open</a></td></tr>{% endfor %}</table>
 </div>
 {% endif %}
 
