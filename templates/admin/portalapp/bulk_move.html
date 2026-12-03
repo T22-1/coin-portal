@@ -17,7 +17,15 @@
           <option value="">Choose destination</option>
           <option value="submission">Submission</option>
           <option value="sale">Sale batch</option>
+          <option value="store">Store or show</option>
           <option value="inventory">Inventory</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label for="store_id"><strong>Store or show</strong></label>
+        <select id="store_id" name="store_id">
+          <option value="">Choose when listing in a store</option>
+          {% for store in stores %}<option value="{{ store.id }}">{{ store.name }} · {{ store.get_store_type_display }}</option>{% endfor %}
         </select>
       </div>
       <div class="form-row">

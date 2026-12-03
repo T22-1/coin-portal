@@ -1,0 +1,15 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<div id="content-main">
+  <p>List the selected products in one store or show. Inventory remains in the master catalog.</p>
+  <ul>{% for record in records %}<li><strong>{{ record.internal_id }}</strong> {{ record.name }}</li>{% endfor %}</ul>
+  <form method="post">
+    {% csrf_token %}
+    {% for record in records %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ record.pk }}">{% endfor %}
+    <input type="hidden" name="action" value="list_selected_in_store">
+    <input type="hidden" name="apply" value="1">
+    <fieldset class="module aligned"><div class="form-row"><label for="store_id"><strong>Store or show</strong></label><select id="store_id" name="store_id" required><option value="">Choose a store</option>{% for store in stores %}<option value="{{ store.id }}">{{ store.name }} · {{ store.get_store_type_display }}</option>{% endfor %}</select></div></fieldset>
+    <div class="submit-row"><input type="submit" value="List selected products" class="default"><a href="../">Cancel</a></div>
+  </form>
+</div>
+{% endblock %}
