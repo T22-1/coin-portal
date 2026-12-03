@@ -22,8 +22,8 @@ from reportlab.lib.units import inch
 from reportlab.pdfgen import canvas
 
 from .invoice_parser import parse_invoice_file
-from .models import Location, IncomingInventoryBatch, IncomingInventoryLine, InventoryItem, ItemPhoto, Certification, Submission, SubmissionItem, SubmissionTube, CrackoutEvent, Sale, SaleItem, SaleTube, Container, PortalTask, Product, NumismaticItem, RawItem, Report, _next_code
-from .views import ACTIVE_SUBMISSION_STATUSES, _add_codes_to_submission, _ensure_container_table_shape, item_labels_pdf_response, product_labels_pdf_response, tube_labels_pdf_response
+from .models import Location, IncomingInventoryBatch, IncomingInventoryLine, InventoryItem, ItemPhoto, Certification, Submission, SubmissionItem, SubmissionTube, CrackoutEvent, Sale, SaleItem, SaleTube, Container, PortalTask, Product, Store, StoreListing, NumismaticItem, RawItem, Report, _next_code
+from .views import ACTIVE_SUBMISSION_STATUSES, _add_codes_to_submission, _ensure_container_table_shape, _list_codes_in_store, item_labels_pdf_response, product_labels_pdf_response, tube_labels_pdf_response
 
 
 PORTALAPP_ADMIN_ACTIONS_JS = "portalapp/admin_inventory_actions.js"
@@ -255,6 +255,21 @@ class AdminBulkMoveMixin:
                     ).delete()
                 self.message_user(request, f"Returned {len(codes)} record(s) to inventory.", level=messages.SUCCESS)
                 return redirect(request.path)
+            elif destination == "store":
+                store_id = (request.POST.get("store_id") or "").strip()
+                store = Store.objects.filter(pk=store_id, active=True).first() if store_id.isdigit() else None
+                if not store:
+                    self.message_user(request, "Choose a destination store.", level=messages.WARNING)
+                else:
+                    added, updated, warnings = _list_codes_in_store(store, codes)
+                    self.message_user(
+                        request,
+                        f"Listed {added} new and updated {updated} existing record(s) in {store.name}.",
+                        level=messages.SUCCESS,
+                    )
+                    for warning in warnings:
+                        self.message_user(request, warning, level=messages.WARNING)
+                    return redirect(request.path)
             else:
                 self.message_user(request, "Choose a destination.", level=messages.WARNING)
 
@@ -265,6 +280,7 @@ class AdminBulkMoveMixin:
             "records": queryset,
             "codes": codes,
             "submissions": Submission.objects.order_by("-created_at", "internal_id"),
+            "stores": Store.objects.filter(active=True).order_by("store_type", "name"),
             "action_checkbox_name": ACTION_CHECKBOX_NAME,
         }
         return render(request, "admin/portalapp/bulk_move.html", context)
@@ -1047,12 +1063,15 @@ class CrackoutAdmin(PortalBulkActionsMixin, admin.ModelAdmin):
 
 @admin.register(Sale)
 class SaleAdmin(PortalBulkActionsMixin, admin.ModelAdmin):
-    list_display = ("internal_id","venue","created_at")
-    search_fields = ("internal_id","venue","notes")
+    list_display = ("internal_id", "store", "venue", "external_order_id", "marketplace_fees", "created_at")
+    list_filter = ("store",)
+    list_select_related = ("store",)
+    search_fields = ("internal_id", "venue", "external_order_id", "notes", "store__name")
 
 
 @admin.register(Product)
 class ProductAdmin(PortalBulkActionsMixin, admin.ModelAdmin):
+    actions = ("list_selected_in_store",)
     list_per_page = 250
     list_display = ("internal_id", "name", "sku", "quantity", "cost_basis", "unit_price", "listing_type", "location", "updated_at")
     list_filter = ("listing_type", "location")
@@ -1072,6 +1091,32 @@ class ProductAdmin(PortalBulkActionsMixin, admin.ModelAdmin):
         "created_at",
         "updated_at",
     )
+
+    @admin.action(description="List selected products in a store...")
+    def list_selected_in_store(self, request, queryset):
+        store_id = (request.POST.get("store_id") or "").strip()
+        if request.POST.get("apply"):
+            store = Store.objects.filter(pk=store_id, active=True).first() if store_id.isdigit() else None
+            if not store:
+                self.message_user(request, "Choose a store.", level=messages.WARNING)
+            else:
+                added, updated, warnings = _list_codes_in_store(store, list(queryset.values_list("internal_id", flat=True)))
+                self.message_user(request, f"Listed {added} new and updated {updated} existing product(s) in {store.name}.", level=messages.SUCCESS)
+                for warning in warnings:
+                    self.message_user(request, warning, level=messages.WARNING)
+                return redirect(request.path)
+        return render(
+            request,
+            "admin/portalapp/store_list.html",
+            {
+                **self.admin_site.each_context(request),
+                "title": f"List {queryset.count()} selected product(s)",
+                "opts": self.model._meta,
+                "records": queryset,
+                "stores": Store.objects.filter(active=True).order_by("store_type", "name"),
+                "action_checkbox_name": ACTION_CHECKBOX_NAME,
+            },
+        )
 
     def changelist_view(self, request, extra_context=None):
         _ensure_product_table()
@@ -1736,3 +1781,30 @@ class PortalTaskAdmin(admin.ModelAdmin):
     list_display = ("title", "assigned_to", "priority", "status", "due_date", "created_by", "updated_at")
     list_filter = ("status", "priority", "assigned_to")
     search_fields = ("title", "details", "assigned_to__username", "created_by__username")
+
+
+@admin.register(Store)
+class StoreAdmin(PortalBulkActionsMixin, admin.ModelAdmin):
+    list_display = ("name", "store_type", "active", "connection_status", "location", "event_start", "event_end", "last_sync_at")
+    list_filter = ("store_type", "active", "connection_status")
+    search_fields = ("name", "external_account_id", "marketplace_url", "notes")
+    list_select_related = ("location",)
+    readonly_fields = ("slug", "last_sync_at", "created_at", "updated_at")
+
+
+@admin.register(StoreListing)
+class StoreListingAdmin(PortalBulkActionsMixin, admin.ModelAdmin):
+    list_display = ("record_code", "store", "listing_type", "price", "quantity", "status", "sync_status", "external_listing_id", "updated_at")
+    list_filter = ("store", "status", "sync_status", "listing_type")
+    list_select_related = ("store", "item", "tube", "product")
+    search_fields = (
+        "channel_sku",
+        "external_listing_id",
+        "store__name",
+        "item__internal_id",
+        "item__cert_number",
+        "tube__internal_id",
+        "product__internal_id",
+        "product__sku",
+    )
+    readonly_fields = ("created_at", "updated_at", "last_sync_at")

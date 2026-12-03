@@ -12,11 +12,12 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.admin.views.decorators import staff_member_required
 from django.db import connection, transaction
 from django.db.utils import DatabaseError
-from django.db.models import Count, Q
+from django.db.models import Count, Q, Sum
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.utils.dateformat import format as date_format
+from django.utils.dateparse import parse_date
 from django.urls import reverse
 from django.views.decorators.http import require_http_methods
 
@@ -28,7 +29,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import BooleanObject, NameObject, TextStringObject
 
 from .invoice_parser import parse_invoice_file
-from .models import IncomingInventoryBatch, IncomingInventoryLine, InventoryItem, Container, PortalTask, Product, Sale, SaleItem, SaleTube, Submission, SubmissionItem, SubmissionTube, PricingPlan
+from .models import LISTING_TYPE_CHOICES, IncomingInventoryBatch, IncomingInventoryLine, InventoryItem, Container, Location, PortalTask, Product, Sale, SaleItem, SaleTube, Store, StoreListing, Submission, SubmissionItem, SubmissionTube, PricingPlan
 
 
 ITEM_PREFIXES = ("ID-", "INV-")
@@ -227,6 +228,101 @@ def _sale_price_from_request(request: HttpRequest, code: str, fallback=None):
     return None
 
 
+def _money_value(value, default=Decimal("0")):
+    cleaned = str(value or "").strip().replace("$", "").replace(",", "")
+    if not cleaned:
+        return default
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return default
+
+
+def _listing_defaults(record):
+    if isinstance(record, InventoryItem):
+        return {"price": record.ask_price, "listing_type": record.listing_type, "quantity": 1}
+    if isinstance(record, Container):
+        return {"price": record.ask_price, "listing_type": record.listing_type, "quantity": record.quantity}
+    return {"price": record.unit_price, "listing_type": record.listing_type, "quantity": record.quantity}
+
+
+def _list_codes_in_store(store: Store, codes: list[str]) -> tuple[int, int, list[str]]:
+    added = 0
+    updated = 0
+    warnings = []
+    seen = set()
+    for raw_code in codes:
+        code = (raw_code or "").strip().upper()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+
+        record = None
+        field_name = ""
+        if code.startswith(ITEM_PREFIXES):
+            record = InventoryItem.objects.filter(internal_id__iexact=code).first()
+            field_name = "item"
+            if record and record.status not in SELLABLE_STATUSES:
+                warnings.append(f"{code} is {record.get_status_display()} and cannot be listed.")
+                continue
+        elif code.startswith("TUBE-"):
+            record = Container.objects.filter(internal_id__iexact=code).first()
+            field_name = "tube"
+            if record and record.sale_lines.exists():
+                warnings.append(f"{code} has already been sold and cannot be listed.")
+                continue
+        else:
+            record = Product.objects.filter(Q(internal_id__iexact=code) | Q(sku__iexact=code)).first()
+            field_name = "product"
+            if record and record.quantity < 1:
+                warnings.append(f"{code} has no available quantity.")
+                continue
+
+        if not record:
+            warnings.append(f"{code} was not found.")
+            continue
+
+        listing, created = StoreListing.objects.get_or_create(
+            store=store,
+            **{field_name: record},
+            defaults={**_listing_defaults(record), "channel_sku": record.internal_id, "status": "ACTIVE"},
+        )
+        if created:
+            added += 1
+        else:
+            changed_fields = []
+            if listing.status in {"ENDED", "PAUSED", "ERROR"}:
+                listing.status = "ACTIVE"
+                changed_fields.append("status")
+            if changed_fields:
+                changed_fields.append("updated_at")
+                listing.save(update_fields=changed_fields)
+            updated += 1
+
+        if store.store_type in {"SHOW", "WHOLESALE"} and store.location:
+            if isinstance(record, InventoryItem):
+                record.location = store.location
+                record.show_location = store.name
+                record.save(update_fields=["location", "show_location"])
+            elif isinstance(record, Product):
+                record.location = store.location
+                record.save(update_fields=["location"])
+        if isinstance(record, InventoryItem) and record.status == "IN_STOCK":
+            record.status = "LISTED"
+            record.save(update_fields=["status"])
+    return added, updated, warnings
+
+
+def _close_store_listings_after_sale(*, item=None, tube=None, product=None, sold_store=None):
+    listings = StoreListing.objects.filter(item=item) if item else StoreListing.objects.filter(tube=tube) if tube else StoreListing.objects.filter(product=product)
+    active_statuses = {"DRAFT", "ACTIVE", "PAUSED", "ERROR"}
+    listings.filter(status__in=active_statuses).exclude(store=sold_store).update(status="ENDED", updated_at=timezone.now())
+    if sold_store:
+        listings.filter(store=sold_store, status__in=active_statuses).update(status="SOLD", updated_at=timezone.now())
+    else:
+        listings.filter(status__in=active_statuses).update(status="ENDED", updated_at=timezone.now())
+
+
 def _clean_scan_code(raw_code: str) -> str:
     return (
         (raw_code or "")
@@ -302,6 +398,8 @@ def _global_search_results(query: str) -> dict:
     submissions = []
     incoming_batches = []
     sales = []
+    stores = []
+    store_listings = []
 
     if query:
         items = list(
@@ -367,13 +465,32 @@ def _global_search_results(query: str) -> dict:
             Sale.objects.filter(
                 Q(internal_id__icontains=query)
                 | Q(venue__icontains=query)
+                | Q(external_order_id__icontains=query)
+                | Q(store__name__icontains=query)
                 | Q(notes__icontains=query)
-            ).order_by("-created_at", "internal_id")[:100]
+            ).select_related("store").order_by("-created_at", "internal_id")[:100]
+        )
+        stores = list(
+            Store.objects.filter(
+                Q(name__icontains=query)
+                | Q(external_account_id__icontains=query)
+                | Q(notes__icontains=query)
+            ).order_by("name")[:100]
+        )
+        store_listings = list(
+            StoreListing.objects.filter(
+                Q(channel_sku__icontains=query)
+                | Q(external_listing_id__icontains=query)
+                | Q(item__internal_id__icontains=query)
+                | Q(tube__internal_id__icontains=query)
+                | Q(product__internal_id__icontains=query)
+                | Q(product__sku__icontains=query)
+            ).select_related("store", "item", "tube", "product").order_by("store__name", "-updated_at")[:100]
         )
 
     result_count = sum(
         len(results)
-        for results in (items, tubes, products, submissions, incoming_batches, sales)
+        for results in (items, tubes, products, submissions, incoming_batches, sales, stores, store_listings)
     )
     return {
         "global_query": query,
@@ -383,6 +500,8 @@ def _global_search_results(query: str) -> dict:
         "submissions": submissions,
         "incoming_batches": incoming_batches,
         "sales": sales,
+        "stores": stores,
+        "store_listings": store_listings,
         "result_count": result_count,
     }
 
@@ -474,6 +593,171 @@ def tasks(request: HttpRequest):
 
 
 @login_required
+def stores_dashboard(request: HttpRequest):
+    stores = list(
+        Store.objects.annotate(
+            active_listing_count=Count("listings", filter=Q(listings__status="ACTIVE"), distinct=True),
+            sale_count=Count("sales", distinct=True),
+        ).order_by("-active", "store_type", "name")
+    )
+    item_totals = {
+        row["sale__store_id"]: row["total"] or Decimal("0")
+        for row in SaleItem.objects.filter(sale__store__isnull=False)
+        .values("sale__store_id")
+        .annotate(total=Sum("sold_price"))
+    }
+    tube_totals = {
+        row["sale__store_id"]: row["total"] or Decimal("0")
+        for row in SaleTube.objects.filter(sale__store__isnull=False)
+        .values("sale__store_id")
+        .annotate(total=Sum("sold_price"))
+    }
+    for store in stores:
+        store.gross_sales = item_totals.get(store.id, Decimal("0")) + tube_totals.get(store.id, Decimal("0"))
+    return render(
+        request,
+        "stores.html",
+        {
+            "stores": stores,
+            "store_types": Store.TYPE_CHOICES,
+            "active_store_count": sum(1 for store in stores if store.active),
+            "active_listing_count": sum(store.active_listing_count for store in stores),
+            "gross_sales": sum((store.gross_sales for store in stores), Decimal("0")),
+        },
+    )
+
+
+@login_required
+@require_http_methods(["POST"])
+def store_create(request: HttpRequest):
+    name = (request.POST.get("name") or "").strip()
+    store_type = (request.POST.get("store_type") or "DIRECT").strip().upper()
+    if not name:
+        messages.warning(request, "Enter a store or show name.")
+        return redirect("stores_dashboard")
+    if store_type not in dict(Store.TYPE_CHOICES):
+        store_type = "OTHER"
+    if Store.objects.filter(name__iexact=name).exists():
+        messages.warning(request, "A store with that name already exists.")
+        return redirect("stores_dashboard")
+    location_name = (request.POST.get("location") or "").strip()
+    location = Location.objects.get_or_create(name=location_name)[0] if location_name else None
+    event_start = parse_date(request.POST.get("event_start") or "")
+    event_end = parse_date(request.POST.get("event_end") or "")
+    if event_start and event_end and event_end < event_start:
+        messages.warning(request, "The end date must be on or after the start date.")
+        return redirect("stores_dashboard")
+    store = Store.objects.create(
+        name=name,
+        store_type=store_type,
+        external_account_id=(request.POST.get("external_account_id") or "").strip(),
+        marketplace_url=(request.POST.get("marketplace_url") or "").strip(),
+        location=location,
+        event_start=event_start,
+        event_end=event_end,
+        notes=(request.POST.get("notes") or "").strip(),
+    )
+    messages.success(request, f"Created {store.name}.")
+    return redirect("store_detail", store_slug=store.slug)
+
+
+@login_required
+def store_detail(request: HttpRequest, store_slug: str):
+    store = get_object_or_404(Store, slug=store_slug)
+    selected_status = (request.GET.get("status") or "").strip().upper()
+    listings = store.listings.select_related("item", "tube", "product").order_by("status", "-updated_at")
+    if selected_status in dict(StoreListing.STATUS_CHOICES):
+        listings = listings.filter(status=selected_status)
+    sales = list(store.sales.prefetch_related("lines", "tube_lines").order_by("-created_at")[:50])
+    for sale in sales:
+        sale.gross_total = sum((line.sold_price or Decimal("0") for line in sale.lines.all()), Decimal("0")) + sum(
+            (line.sold_price or Decimal("0") for line in sale.tube_lines.all()), Decimal("0")
+        )
+        sale.net_total = sale.gross_total + sale.shipping_charged + sale.sales_tax - sale.marketplace_fees
+    return render(
+        request,
+        "store_detail.html",
+        {
+            "store": store,
+            "listings": listings[:500],
+            "sales": sales,
+            "selected_status": selected_status,
+            "listing_statuses": StoreListing.STATUS_CHOICES,
+            "listing_types": LISTING_TYPE_CHOICES,
+            "store_types": Store.TYPE_CHOICES,
+        },
+    )
+
+
+@login_required
+@require_http_methods(["POST"])
+def store_update(request: HttpRequest, store_slug: str):
+    store = get_object_or_404(Store, slug=store_slug)
+    name = (request.POST.get("name") or store.name).strip()
+    if Store.objects.exclude(pk=store.pk).filter(name__iexact=name).exists():
+        messages.warning(request, "Another store already uses that name.")
+        return redirect("store_detail", store_slug=store.slug)
+    event_start = parse_date(request.POST.get("event_start") or "")
+    event_end = parse_date(request.POST.get("event_end") or "")
+    if event_start and event_end and event_end < event_start:
+        messages.warning(request, "The end date must be on or after the start date.")
+        return redirect("store_detail", store_slug=store.slug)
+    store.name = name
+    store_type = (request.POST.get("store_type") or store.store_type).strip().upper()
+    if store_type in dict(Store.TYPE_CHOICES):
+        store.store_type = store_type
+    store.active = request.POST.get("active") == "1"
+    store.external_account_id = (request.POST.get("external_account_id") or "").strip()
+    store.marketplace_url = (request.POST.get("marketplace_url") or "").strip()
+    location_name = (request.POST.get("location") or "").strip()
+    store.location = Location.objects.get_or_create(name=location_name)[0] if location_name else None
+    store.event_start = event_start
+    store.event_end = event_end
+    store.notes = (request.POST.get("notes") or "").strip()
+    store.save()
+    messages.success(request, f"Updated {store.name}.")
+    return redirect("store_detail", store_slug=store.slug)
+
+
+@login_required
+@require_http_methods(["POST"])
+def store_add_listings(request: HttpRequest, store_slug: str):
+    store = get_object_or_404(Store, slug=store_slug, active=True)
+    raw_codes = request.POST.get("codes") or ""
+    codes = [code for code in re.split(r"[\s,]+", raw_codes) if code]
+    added, updated, warnings = _list_codes_in_store(store, codes)
+    if added or updated:
+        messages.success(request, f"Listed {added} new and updated {updated} existing record(s).")
+    for warning in warnings:
+        messages.warning(request, warning)
+    if not codes:
+        messages.warning(request, "Enter or scan at least one inventory ID or SKU.")
+    return redirect("store_detail", store_slug=store.slug)
+
+
+@login_required
+@require_http_methods(["POST"])
+def store_listing_update(request: HttpRequest, store_slug: str, listing_id: int):
+    store = get_object_or_404(Store, slug=store_slug)
+    listing = get_object_or_404(StoreListing, pk=listing_id, store=store)
+    status = (request.POST.get("status") or listing.status).strip().upper()
+    listing_type = (request.POST.get("listing_type") or listing.listing_type).strip().upper()
+    if status in dict(StoreListing.STATUS_CHOICES):
+        listing.status = status
+    if listing_type in dict(LISTING_TYPE_CHOICES):
+        listing.listing_type = listing_type
+    listing.price = _money_value(request.POST.get("price"), default=None)
+    quantity = (request.POST.get("quantity") or "").strip()
+    if quantity.isdigit() and int(quantity) > 0:
+        listing.quantity = int(quantity)
+    listing.channel_sku = (request.POST.get("channel_sku") or listing.record_code).strip()
+    listing.external_listing_id = (request.POST.get("external_listing_id") or "").strip()
+    listing.save()
+    messages.success(request, f"Updated {listing.record_code} in {store.name}.")
+    return redirect("store_detail", store_slug=store.slug)
+
+
+@login_required
 def inventory_master_list(request: HttpRequest):
     query = (request.GET.get("q") or "").strip()
     status = (request.GET.get("status") or "").strip()
@@ -556,6 +840,7 @@ def inventory_master_list(request: HttpRequest):
             "status_tabs": [("", "All")] + list(InventoryItem.STATUS_CHOICES),
             "holders": holders,
             "submissions": _submission_stable_queryset().order_by("-created_at", "internal_id"),
+            "stores": Store.objects.filter(active=True).order_by("store_type", "name"),
         },
     )
 
@@ -775,6 +1060,7 @@ def inventory_bulk_move(request: HttpRequest):
 
     item_codes = [value.split(":", 1)[1] for value in selections if value.startswith("item:")]
     tube_codes = [value.split(":", 1)[1] for value in selections if value.startswith("tube:")]
+    product_codes = [value.split(":", 1)[1] for value in selections if value.startswith("product:")]
 
     if action == "labels":
         items_by_code = InventoryItem.objects.in_bulk(item_codes, field_name="internal_id")
@@ -819,6 +1105,19 @@ def inventory_bulk_move(request: HttpRequest):
         for warning in warnings:
             messages.warning(request, warning)
         return redirect("submission_packet", submission_id=submission.id)
+
+    if action == "store":
+        store_id = (request.POST.get("store_id") or "").strip()
+        store = Store.objects.filter(pk=store_id, active=True).first() if store_id.isdigit() else None
+        if not store:
+            messages.warning(request, "Choose a store before listing the selected records.")
+            return redirect("inventory_master_list")
+        added, updated, warnings = _list_codes_in_store(store, item_codes + tube_codes + product_codes)
+        if added or updated:
+            messages.success(request, f"Listed {added} new and updated {updated} existing record(s) in {store.name}.")
+        for warning in warnings:
+            messages.warning(request, warning)
+        return redirect("store_detail", store_slug=store.slug)
 
     messages.warning(request, "Choose where to move the selected records.")
     return redirect("inventory_master_list")
@@ -933,7 +1232,11 @@ def sale_batch(request: HttpRequest):
                 tubes.append(Container.objects.get(internal_id=code))
             except Container.DoesNotExist:
                 pass
-    return render(request, "sale_batch.html", {"items": items, "tubes": tubes})
+    return render(
+        request,
+        "sale_batch.html",
+        {"items": items, "tubes": tubes, "stores": Store.objects.filter(active=True)},
+    )
 
 @login_required
 @require_http_methods(["POST"])
@@ -943,8 +1246,17 @@ def sale_complete(request: HttpRequest):
         _ensure_container_table_shape()
     except DatabaseError:
         pass
-    venue = (request.POST.get("venue") or "").strip()
-    sale = Sale.objects.create(venue=venue)
+    store_id = (request.POST.get("store_id") or "").strip()
+    store = Store.objects.filter(pk=store_id, active=True).first() if store_id.isdigit() else None
+    venue = (request.POST.get("venue") or "").strip() or (store.name if store else "")
+    sale = Sale.objects.create(
+        venue=venue,
+        store=store,
+        external_order_id=(request.POST.get("external_order_id") or "").strip(),
+        marketplace_fees=_money_value(request.POST.get("marketplace_fees")),
+        shipping_charged=_money_value(request.POST.get("shipping_charged")),
+        sales_tax=_money_value(request.POST.get("sales_tax")),
+    )
 
     # Items
     batch = request.session.get("sale_batch", [])
@@ -961,6 +1273,7 @@ def sale_complete(request: HttpRequest):
             SaleItem.objects.create(sale=sale, item=item, sold_price=sold_price)
             item.status = "SOLD"
             item.save(update_fields=["status"])
+            _close_store_listings_after_sale(item=item, sold_store=store)
         elif code.startswith("TUBE-"):
             try:
                 tube = Container.objects.get(internal_id=code)
@@ -968,6 +1281,7 @@ def sale_complete(request: HttpRequest):
                 continue
             sold_price = _sale_price_from_request(request, code, tube.ask_price)
             SaleTube.objects.create(sale=sale, tube=tube, sold_price=sold_price)
+            _close_store_listings_after_sale(tube=tube, sold_store=store)
 
     request.session["sale_batch"] = []
     request.session.modified = True

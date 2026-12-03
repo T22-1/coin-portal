@@ -4,8 +4,10 @@ from pathlib import Path
 import re
 from django.conf import settings
 from django.core.files.base import ContentFile
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
+from django.utils.text import slugify
 from PIL import Image, ImageOps
 
 CODE_STARTS = {
@@ -129,6 +131,53 @@ def series_for_coin(date_mint_mark: str, denomination: str) -> str:
 class Location(models.Model):
     name = models.CharField(max_length=120, unique=True)
     def __str__(self): return self.name
+
+
+class Store(models.Model):
+    TYPE_CHOICES = (
+        ("EBAY", "eBay store"),
+        ("SHOW", "Coin show"),
+        ("WHOLESALE", "Wholesale"),
+        ("DIRECT", "Direct sales"),
+        ("OTHER", "Other"),
+    )
+    CONNECTION_CHOICES = (
+        ("NOT_CONNECTED", "Not connected"),
+        ("CONNECTED", "Connected"),
+        ("ERROR", "Needs attention"),
+    )
+
+    name = models.CharField(max_length=160, unique=True)
+    slug = models.SlugField(max_length=180, unique=True, blank=True)
+    store_type = models.CharField(max_length=16, choices=TYPE_CHOICES, default="DIRECT")
+    active = models.BooleanField(default=True)
+    external_account_id = models.CharField("Account / store ID", max_length=160, blank=True)
+    marketplace_url = models.URLField(blank=True)
+    connection_status = models.CharField(max_length=20, choices=CONNECTION_CHOICES, default="NOT_CONNECTED")
+    location = models.ForeignKey(Location, null=True, blank=True, on_delete=models.SET_NULL, related_name="stores")
+    event_start = models.DateField(null=True, blank=True)
+    event_end = models.DateField(null=True, blank=True)
+    notes = models.TextField(blank=True)
+    last_sync_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-active", "store_type", "name")
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            base = slugify(self.name) or "store"
+            candidate = base
+            suffix = 2
+            while Store.objects.exclude(pk=self.pk).filter(slug=candidate).exists():
+                candidate = f"{base}-{suffix}"
+                suffix += 1
+            self.slug = candidate
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
 
 class InventoryItem(models.Model):
     internal_id = models.CharField(
@@ -385,6 +434,11 @@ class Sale(models.Model):
     internal_id = models.CharField(max_length=20, unique=True, blank=True)  # SALE-000001
     created_at = models.DateTimeField(default=timezone.now)
     venue = models.CharField(max_length=80, blank=True)  # show/wholesale/IG/etc.
+    store = models.ForeignKey(Store, null=True, blank=True, on_delete=models.SET_NULL, related_name="sales")
+    external_order_id = models.CharField(max_length=120, blank=True)
+    marketplace_fees = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    shipping_charged = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    sales_tax = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     notes = models.TextField(blank=True)
 
     def save(self, *args, **kwargs):
@@ -503,6 +557,83 @@ class Product(models.Model):
 
     def __str__(self):
         return self.name or self.internal_id
+
+
+class StoreListing(models.Model):
+    STATUS_CHOICES = (
+        ("DRAFT", "Draft"),
+        ("ACTIVE", "Active"),
+        ("PAUSED", "Paused"),
+        ("ENDED", "Ended"),
+        ("SOLD", "Sold"),
+        ("ERROR", "Needs attention"),
+    )
+    SYNC_CHOICES = (
+        ("NOT_CONNECTED", "Not connected"),
+        ("PENDING", "Pending"),
+        ("SYNCED", "Synced"),
+        ("ERROR", "Error"),
+    )
+
+    store = models.ForeignKey(Store, on_delete=models.CASCADE, related_name="listings")
+    item = models.ForeignKey(InventoryItem, null=True, blank=True, on_delete=models.CASCADE, related_name="store_listings")
+    tube = models.ForeignKey(Container, null=True, blank=True, on_delete=models.CASCADE, related_name="store_listings")
+    product = models.ForeignKey(Product, null=True, blank=True, on_delete=models.CASCADE, related_name="store_listings")
+    channel_sku = models.CharField("Store SKU", max_length=100, blank=True)
+    external_listing_id = models.CharField(max_length=120, blank=True)
+    listing_type = models.CharField(max_length=12, choices=LISTING_TYPE_CHOICES, default="FIXED")
+    price = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    quantity = models.PositiveIntegerField(default=1)
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="ACTIVE")
+    sync_status = models.CharField(max_length=20, choices=SYNC_CHOICES, default="NOT_CONNECTED")
+    sync_error = models.TextField(blank=True)
+    last_sync_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("store", "status", "-updated_at")
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(item__isnull=False, tube__isnull=True, product__isnull=True)
+                    | models.Q(item__isnull=True, tube__isnull=False, product__isnull=True)
+                    | models.Q(item__isnull=True, tube__isnull=True, product__isnull=False)
+                ),
+                name="store_listing_exactly_one_record",
+            ),
+            models.UniqueConstraint(fields=("store", "item"), name="unique_store_item_listing"),
+            models.UniqueConstraint(fields=("store", "tube"), name="unique_store_tube_listing"),
+            models.UniqueConstraint(fields=("store", "product"), name="unique_store_product_listing"),
+        ]
+
+    @property
+    def record(self):
+        return self.item or self.tube or self.product
+
+    @property
+    def record_code(self):
+        return self.record.internal_id if self.record else ""
+
+    @property
+    def record_description(self):
+        if self.item:
+            return " ".join(part for part in (self.item.date_mm, self.item.denomination, self.item.series) if part)
+        if self.tube:
+            return self.tube.display_label_text()
+        return self.product.name if self.product else ""
+
+    def clean(self):
+        if sum(value is not None for value in (self.item_id, self.tube_id, self.product_id)) != 1:
+            raise ValidationError("Choose exactly one inventory item, tube, or product.")
+
+    def save(self, *args, **kwargs):
+        if not self.channel_sku and self.record:
+            self.channel_sku = self.record.internal_id
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.store}: {self.record_code}"
 
 
 class PortalTask(models.Model):

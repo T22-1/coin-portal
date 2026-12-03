@@ -19,7 +19,7 @@ from reportlab.pdfgen import canvas
 from pypdf import PdfReader
 from PIL import Image
 
-from .models import Container, CrackoutEvent, IncomingInventoryBatch, InventoryItem, ItemPhoto, PortalTask, PricingPlan, Product, Sale, SaleItem, SaleTube, Submission, SubmissionItem, SubmissionTube
+from .models import Container, CrackoutEvent, IncomingInventoryBatch, InventoryItem, ItemPhoto, Location, PortalTask, PricingPlan, Product, Sale, SaleItem, SaleTube, Store, StoreListing, Submission, SubmissionItem, SubmissionTube
 from .views import LABEL_BUSINESS_NAME, LABEL_MARGIN_X, LABEL_WIDTH, NGC_CUSTOMER_NUMBER, _fit_code128, _pcgs_submission_number, _submission_form_number
 
 
@@ -57,6 +57,161 @@ class PortalSmokeTests(TestCase):
         self.assertEqual(task.created_by, self.user)
         self.assertNotContains(self.client.get(reverse("tasks")), "Pack submission")
         self.assertContains(self.client.get(f"{reverse('tasks')}?view=all"), "Pack submission")
+
+    def test_store_dashboard_creates_a_show_channel(self):
+        self.client.force_login(self.user)
+
+        response = self.client.post(
+            reverse("store_create"),
+            {
+                "name": "FUN Show 2027",
+                "store_type": "SHOW",
+                "location": "Booth 412 Case 2",
+                "event_start": "2027-01-07",
+                "event_end": "2027-01-10",
+            },
+        )
+
+        store = Store.objects.get(name="FUN Show 2027")
+        self.assertRedirects(response, reverse("store_detail", args=[store.slug]))
+        self.assertEqual(store.store_type, "SHOW")
+        self.assertEqual(store.location.name, "Booth 412 Case 2")
+        self.assertContains(self.client.get(reverse("stores_dashboard")), "FUN Show 2027")
+
+    def test_store_forms_reject_conflicting_names_and_backwards_dates(self):
+        self.client.force_login(self.user)
+        first = Store.objects.create(name="Primary eBay", store_type="EBAY")
+        second = Store.objects.create(name="Wholesale", store_type="WHOLESALE")
+
+        response = self.client.post(
+            reverse("store_update", args=[second.slug]),
+            {"name": first.name, "store_type": "WHOLESALE", "active": "1"},
+        )
+        self.assertRedirects(response, reverse("store_detail", args=[second.slug]))
+        second.refresh_from_db()
+        self.assertEqual(second.name, "Wholesale")
+
+        response = self.client.post(
+            reverse("store_create"),
+            {
+                "name": "Backwards Show",
+                "store_type": "SHOW",
+                "event_start": "2027-05-10",
+                "event_end": "2027-05-01",
+            },
+        )
+        self.assertRedirects(response, reverse("stores_dashboard"))
+        self.assertFalse(Store.objects.filter(name="Backwards Show").exists())
+
+    def test_global_search_finds_stores_and_store_listings(self):
+        self.client.force_login(self.user)
+        store = Store.objects.create(name="Treasure Coast eBay", store_type="EBAY")
+        item = InventoryItem.objects.create(internal_id="ID-STORE-SEARCH")
+        StoreListing.objects.create(
+            store=store,
+            item=item,
+            channel_sku="EBAY-CHANNEL-55",
+            external_listing_id="LISTING-987654",
+        )
+
+        store_response = self.client.get(reverse("global_search"), {"global_q": "Treasure Coast"})
+        listing_response = self.client.get(reverse("global_search"), {"global_q": "LISTING-987654"})
+
+        self.assertContains(store_response, store.name)
+        self.assertContains(listing_response, item.internal_id)
+
+    def test_inventory_bulk_lists_items_tubes_and_products_in_store(self):
+        self.client.force_login(self.user)
+        store = Store.objects.create(name="Wholesale Floor", store_type="WHOLESALE")
+        item = InventoryItem.objects.create(internal_id="ID-STORE-001", ask_price=Decimal("125.00"))
+        tube = Container.objects.create(internal_id="TUBE-STORE-001", quantity=20, ask_price=Decimal("300.00"))
+        product = Product.objects.create(internal_id="PROD-STORE-001", name="Coin Flips", quantity=10, unit_price=Decimal("4.00"))
+
+        response = self.client.post(
+            reverse("inventory_bulk_move"),
+            {
+                "bulk_action": "store",
+                "store_id": store.id,
+                "selected_records": [
+                    f"item:{item.internal_id}",
+                    f"tube:{tube.internal_id}",
+                    f"product:{product.internal_id}",
+                ],
+            },
+        )
+
+        self.assertRedirects(response, reverse("store_detail", args=[store.slug]))
+        self.assertEqual(StoreListing.objects.filter(store=store).count(), 3)
+        self.assertEqual(StoreListing.objects.get(store=store, item=item).price, Decimal("125.00"))
+        self.assertEqual(StoreListing.objects.get(store=store, tube=tube).quantity, 20)
+        self.assertEqual(StoreListing.objects.get(store=store, product=product).quantity, 10)
+
+    def test_show_listing_updates_physical_location(self):
+        self.client.force_login(self.user)
+        location = Location.objects.create(name="FUN Booth 412")
+        store = Store.objects.create(name="FUN Show", store_type="SHOW", location=location)
+        item = InventoryItem.objects.create(internal_id="ID-SHOW-001")
+
+        self.client.post(
+            reverse("store_add_listings", args=[store.slug]),
+            {"codes": item.internal_id},
+        )
+
+        item.refresh_from_db()
+        self.assertEqual(item.location, location)
+        self.assertEqual(item.show_location, store.name)
+        self.assertEqual(item.status, "LISTED")
+
+    def test_store_sale_closes_cross_listings(self):
+        self.client.force_login(self.user)
+        sold_store = Store.objects.create(name="eBay Main", store_type="EBAY")
+        other_store = Store.objects.create(name="eBay Wholesale", store_type="EBAY")
+        item = InventoryItem.objects.create(internal_id="ID-CROSS-001", ask_price=Decimal("500.00"))
+        sold_listing = StoreListing.objects.create(store=sold_store, item=item, price=Decimal("500.00"))
+        other_listing = StoreListing.objects.create(store=other_store, item=item, price=Decimal("525.00"))
+        session = self.client.session
+        session["sale_batch"] = [item.internal_id]
+        session.save()
+
+        response = self.client.post(
+            reverse("sale_complete"),
+            {
+                "store_id": sold_store.id,
+                "external_order_id": "EBAY-ORDER-55",
+                "marketplace_fees": "65.00",
+                f"price_{item.internal_id}": "500.00",
+            },
+        )
+
+        sale = Sale.objects.get(external_order_id="EBAY-ORDER-55")
+        self.assertRedirects(response, reverse("sale_invoice_pdf", args=[sale.id]))
+        self.assertEqual(sale.store, sold_store)
+        self.assertEqual(sale.marketplace_fees, Decimal("65.00"))
+        sold_listing.refresh_from_db()
+        other_listing.refresh_from_db()
+        item.refresh_from_db()
+        self.assertEqual(sold_listing.status, "SOLD")
+        self.assertEqual(other_listing.status, "ENDED")
+        self.assertEqual(item.status, "SOLD")
+
+    def test_admin_bulk_move_lists_inventory_in_store(self):
+        self.client.force_login(self.user)
+        store = Store.objects.create(name="Admin Store", store_type="DIRECT")
+        item = InventoryItem.objects.create(internal_id="ID-ADMIN-STORE")
+
+        response = self.client.post(
+            reverse("admin:portalapp_inventoryitem_changelist"),
+            {
+                "action": "move_selected_records",
+                "_selected_action": [item.id],
+                "destination": "store",
+                "store_id": store.id,
+                "apply": "1",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(StoreListing.objects.filter(store=store, item=item).exists())
 
     def test_authenticated_pages_show_global_search(self):
         self.client.force_login(self.user)
