@@ -1334,6 +1334,18 @@ class PortalSmokeTests(TestCase):
         self.assertIn("CERT 51076687", text)
         self.assertIn("ASK $2,450.00", text)
 
+        rendered_text = []
+
+        def collect_text(value, _cm, _tm, font, size):
+            if value.strip():
+                rendered_text.append((value.strip(), font.get("/BaseFont"), size))
+
+        PdfReader(BytesIO(response.content)).pages[0].extract_text(visitor_text=collect_text)
+        for expected in (item.internal_id, "1881-S | $1 | PCGS | MS65", "ASK $2,450.00", "SuppliesCorp | CERT 51076687"):
+            value, font, size = next(row for row in rendered_text if row[0] == expected)
+            self.assertEqual(font, "/Helvetica-Bold")
+            self.assertGreaterEqual(size, 5.5 if value != item.internal_id else 7.0)
+
     def test_item_label_pdf_renders_auction_listing(self):
         self.client.force_login(self.user)
         item = InventoryItem.objects.create(

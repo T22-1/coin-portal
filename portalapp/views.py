@@ -1476,10 +1476,10 @@ def _draw_item_label(c: canvas.Canvas, item: InventoryItem) -> None:
 
     x_margin = LABEL_MARGIN_X
     usable_width = LABEL_WIDTH - (2 * x_margin)
-    y_top = 0.58 * inch
+    y_top = 0.61 * inch
 
     # Line 1: internal id
-    _draw_fit_text(c, item.internal_id, x_margin, y_top, usable_width, "Helvetica-Bold", 8.5, 6.0)
+    _draw_fit_text(c, item.internal_id, x_margin, y_top, usable_width, "Helvetica-Bold", 10.0, 7.0)
 
     # Line 2: details
     details = []
@@ -1497,14 +1497,14 @@ def _draw_item_label(c: canvas.Canvas, item: InventoryItem) -> None:
         details.append("CAC")
 
     line2 = " | ".join(details)
-    _draw_fit_text(c, line2, x_margin, y_top - 0.12 * inch, usable_width, "Helvetica", 5.5, 4.5)
+    _draw_fit_text(c, line2, x_margin, y_top - 0.12 * inch, usable_width, "Helvetica-Bold", 6.5, 5.0)
 
-    _draw_fit_text(c, _ask_price_label(item.ask_price, item.listing_type), x_margin, y_top - 0.22 * inch, usable_width, "Helvetica-Bold", 6.5, 5.0)
+    _draw_fit_text(c, _ask_price_label(item.ask_price, item.listing_type), x_margin, y_top - 0.225 * inch, usable_width, "Helvetica-Bold", 7.5, 5.5)
 
     footer = LABEL_BUSINESS_NAME
     if item.cert_number:
         footer = f"{footer} | CERT {item.cert_number}"
-    _draw_fit_text(c, footer, x_margin, y_top - 0.31 * inch, usable_width, "Helvetica", 4.8, 3.0)
+    _draw_fit_text(c, footer, x_margin, y_top - 0.325 * inch, usable_width, "Helvetica-Bold", 5.8, 3.5)
 
     # Barcode
     barcode = _fit_code128(item.internal_id, usable_width, 0.0078 * inch, 0.0045 * inch)
