@@ -501,6 +501,32 @@ class Container(models.Model):
             models.Index(fields=["date_mm"], name="tube_date_mm_idx"),
         ]
 
+
+class TubePhoto(models.Model):
+    tube = models.ForeignKey(Container, on_delete=models.CASCADE, related_name="photos")
+    image = models.ImageField(upload_to="tube_photos/")
+    tag = models.CharField(max_length=40, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    def save(self, *args, **kwargs):
+        if self.image and not getattr(self.image, "_committed", True):
+            image = ImageOps.exif_transpose(Image.open(self.image))
+            image.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+            if image.mode in ("RGBA", "LA"):
+                background = Image.new("RGB", image.size, "white")
+                background.paste(image, mask=image.getchannel("A"))
+                image = background
+            elif image.mode != "RGB":
+                image = image.convert("RGB")
+
+            output = BytesIO()
+            image.save(output, format="JPEG", quality=85, optimize=True, progressive=True)
+            filename = f"{Path(self.image.name).stem}.jpg"
+            self.image = ContentFile(output.getvalue(), name=filename)
+
+        super().save(*args, **kwargs)
+
+
 class SaleTube(models.Model):
     sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="tube_lines")
     tube = models.ForeignKey(Container, on_delete=models.PROTECT, related_name="sale_lines")

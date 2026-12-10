@@ -19,7 +19,7 @@ from reportlab.pdfgen import canvas
 from pypdf import PdfReader
 from PIL import Image
 
-from .models import Container, CrackoutEvent, IncomingInventoryBatch, InventoryItem, ItemPhoto, Location, PortalTask, PricingPlan, Product, Sale, SaleItem, SaleTube, Store, StoreListing, Submission, SubmissionItem, SubmissionTube
+from .models import Container, CrackoutEvent, IncomingInventoryBatch, InventoryItem, ItemPhoto, Location, PortalTask, PricingPlan, Product, Sale, SaleItem, SaleTube, Store, StoreListing, Submission, SubmissionItem, SubmissionTube, TubePhoto
 from .views import LABEL_BUSINESS_NAME, LABEL_MARGIN_X, LABEL_WIDTH, NGC_CUSTOMER_NUMBER, _fit_code128, _pcgs_submission_number, _submission_form_number
 
 
@@ -503,6 +503,43 @@ class PortalSmokeTests(TestCase):
         optimized = Image.open(photo.image)
         self.assertEqual(optimized.format, "JPEG")
         self.assertLessEqual(max(optimized.size), 2400)
+
+    def test_tube_page_shows_attached_photos(self):
+        self.client.force_login(self.user)
+        tube = Container.objects.create(internal_id="TUBE-PHOTO-001", label_text="1943-D cents", quantity=50)
+        TubePhoto.objects.create(tube=tube, image="tube_photos/example.jpg", tag="full tube")
+
+        response = self.client.get(reverse("tube_by_code", kwargs={"code": tube.internal_id}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "/media/tube_photos/example.jpg")
+        self.assertContains(response, "Full Tube")
+        self.assertContains(response, "Add or manage photos")
+
+    def test_tube_photo_is_resized_and_saved_as_jpeg(self):
+        tube = Container.objects.create(internal_id="TUBE-PHOTO-002", label_text="Wheat cents", quantity=50)
+        source = BytesIO()
+        Image.new("RGB", (3000, 1800), "navy").save(source, format="PNG")
+        upload = SimpleUploadedFile("large-tube-photo.png", source.getvalue(), content_type="image/png")
+        photo = TubePhoto(tube=tube, image=upload, tag="contents")
+
+        with patch("django.db.models.Model.save") as model_save:
+            photo.save()
+
+        model_save.assert_called_once()
+        self.assertTrue(photo.image.name.endswith(".jpg"))
+        optimized = Image.open(photo.image)
+        self.assertEqual(optimized.format, "JPEG")
+        self.assertLessEqual(max(optimized.size), 2400)
+
+    def test_tube_admin_includes_photo_uploads(self):
+        self.client.force_login(self.user)
+        tube = Container.objects.create(internal_id="TUBE-PHOTO-003", label_text="Wheat cents", quantity=50)
+
+        response = self.client.get(reverse("admin:portalapp_container_change", args=[tube.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Tube photos")
 
     def test_tubes_page_has_single_and_bulk_label_controls(self):
         self.client.force_login(self.user)

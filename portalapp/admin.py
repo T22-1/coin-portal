@@ -22,7 +22,7 @@ from reportlab.lib.units import inch
 from reportlab.pdfgen import canvas
 
 from .invoice_parser import parse_invoice_file
-from .models import Location, IncomingInventoryBatch, IncomingInventoryLine, InventoryItem, ItemPhoto, Certification, Submission, SubmissionItem, SubmissionTube, CrackoutEvent, Sale, SaleItem, SaleTube, Container, PortalTask, Product, Store, StoreListing, NumismaticItem, RawItem, Report, _next_code
+from .models import Location, IncomingInventoryBatch, IncomingInventoryLine, InventoryItem, ItemPhoto, TubePhoto, Certification, Submission, SubmissionItem, SubmissionTube, CrackoutEvent, Sale, SaleItem, SaleTube, Container, PortalTask, Product, Store, StoreListing, NumismaticItem, RawItem, Report, _next_code
 from .views import ACTIVE_SUBMISSION_STATUSES, _add_codes_to_submission, _ensure_container_table_shape, _list_codes_in_store, item_labels_pdf_response, product_labels_pdf_response, tube_labels_pdf_response
 
 
@@ -652,6 +652,12 @@ class IncomingInventoryBatchAdmin(PortalBulkActionsMixin, admin.ModelAdmin):
 class PhotoInline(admin.TabularInline):
     model = ItemPhoto
     extra = 0
+
+
+class TubePhotoInline(admin.TabularInline):
+    model = TubePhoto
+    extra = 0
+
 
 class CertInline(admin.TabularInline):
     model = Certification
@@ -1636,6 +1642,7 @@ class ContainerAdmin(AdminBulkMoveMixin, PortalBulkActionsMixin, admin.ModelAdmi
         "notes",
         "created_at",
     )
+    inlines = [TubePhotoInline]
 
     def changelist_view(self, request, extra_context=None):
         _ensure_container_table_shape()
