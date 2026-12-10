@@ -1318,6 +1318,7 @@ class PortalSmokeTests(TestCase):
             date_mm="1881-S",
             holder="PCGS",
             grade_text="MS65",
+            cert_number="51076687",
             ask_price="2450.00",
         )
 
@@ -1330,6 +1331,7 @@ class PortalSmokeTests(TestCase):
         text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages)
         self.assertIn(LABEL_BUSINESS_NAME, text)
         self.assertEqual(LABEL_BUSINESS_NAME, "SuppliesCorp")
+        self.assertIn("CERT 51076687", text)
         self.assertIn("ASK $2,450.00", text)
 
     def test_item_label_pdf_renders_auction_listing(self):
@@ -1651,7 +1653,7 @@ class PortalSmokeTests(TestCase):
 
     def test_admin_batch_label_pdf_renders_selected_items(self):
         self.client.force_login(self.user)
-        first = InventoryItem.objects.create(internal_id="ID-76519140911")
+        first = InventoryItem.objects.create(internal_id="ID-76519140911", cert_number="8991015409")
         second = InventoryItem.objects.create(internal_id="ID-76519140912")
         url = reverse("admin:portalapp_inventoryitem_print_labels")
 
@@ -1660,6 +1662,8 @@ class PortalSmokeTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Content-Type"], "application/pdf")
         self.assertTrue(response.content.startswith(b"%PDF"))
+        text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(response.content)).pages)
+        self.assertIn("CERT 8991015409", text)
 
     def test_admin_batch_label_pdf_renders_selected_tubes(self):
         self.client.force_login(self.user)

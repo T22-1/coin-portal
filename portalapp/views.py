@@ -1501,7 +1501,10 @@ def _draw_item_label(c: canvas.Canvas, item: InventoryItem) -> None:
 
     _draw_fit_text(c, _ask_price_label(item.ask_price, item.listing_type), x_margin, y_top - 0.22 * inch, usable_width, "Helvetica-Bold", 6.5, 5.0)
 
-    _draw_fit_text(c, LABEL_BUSINESS_NAME, x_margin, y_top - 0.31 * inch, usable_width, "Helvetica", 4.8, 4.0)
+    footer = LABEL_BUSINESS_NAME
+    if item.cert_number:
+        footer = f"{footer} | CERT {item.cert_number}"
+    _draw_fit_text(c, footer, x_margin, y_top - 0.31 * inch, usable_width, "Helvetica", 4.8, 3.0)
 
     # Barcode
     barcode = _fit_code128(item.internal_id, usable_width, 0.0078 * inch, 0.0045 * inch)
