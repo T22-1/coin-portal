@@ -338,6 +338,8 @@ class IntakeTests(TestCase):
         self.batch.refresh_from_db()
         self.assertEqual(bytes(self.batch.source_blob), b"replacement")
         self.assertEqual(self.batch.source_name, "replacement.pdf")
+        self.assertTrue(self.batch.source_file)
+        self.assertTrue(self.batch.source_file.storage.exists(self.batch.source_file.name))
 
     def test_save_review_also_stores_selected_document(self):
         self.line()

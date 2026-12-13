@@ -23,6 +23,16 @@ LISTING_TYPE_CHOICES = (
     ("AUCTION", "Auction"),
 )
 
+INVENTORY_STATUS_CHOICES = (
+    ("IN_STOCK", "In Stock"),
+    ("PREP_GRADING", "Preparation for Grading"),
+    ("AT_GRADING", "At Grading"),
+    ("RETURN_PENDING", "Return to Seller"),
+    ("LISTED", "Listed"),
+    ("SOLD", "Sold"),
+    ("REJECT_BULK", "Reject/Bulk"),
+)
+
 def _next_code(prefix: str, model_cls: type[models.Model], field_name: str = "internal_id") -> str:
     start = CODE_STARTS.get(prefix, 1950)
     prefix_marker = f"{prefix}-"
@@ -208,13 +218,7 @@ class InventoryItem(models.Model):
     listing_type = models.CharField(max_length=12, choices=LISTING_TYPE_CHOICES, default="FIXED")
 
     # Workflow
-    STATUS_CHOICES = [
-        ("IN_STOCK", "In Stock"),
-        ("AT_GRADING", "At Grading"),
-        ("LISTED", "Listed"),
-        ("SOLD", "Sold"),
-        ("REJECT_BULK", "Reject/Bulk"),
-    ]
+    STATUS_CHOICES = INVENTORY_STATUS_CHOICES
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="IN_STOCK")
 
     location = models.ForeignKey(Location, null=True, blank=True, on_delete=models.SET_NULL, related_name="items")
@@ -470,6 +474,7 @@ class Container(models.Model):
     cost_basis = models.DecimalField("Cost", max_digits=12, decimal_places=2, null=True, blank=True)
     ask_price = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     listing_type = models.CharField(max_length=12, choices=LISTING_TYPE_CHOICES, default="FIXED")
+    status = models.CharField(max_length=20, choices=INVENTORY_STATUS_CHOICES, default="IN_STOCK", db_index=True)
     notes = models.TextField(blank=True)
 
     def generated_label_text(self):

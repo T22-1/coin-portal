@@ -209,6 +209,26 @@ class AdminBulkMoveMixin:
         destination = (request.POST.get("destination") or "").strip()
 
         if request.POST.get("apply"):
+            if destination in {"prep", "return"}:
+                status = "PREP_GRADING" if destination == "prep" else "RETURN_PENDING"
+                note = (request.POST.get("workflow_note") or "").strip()
+                moved = 0
+                for record in queryset.exclude(status="SOLD"):
+                    if self._is_inventory_model():
+                        SubmissionItem.objects.filter(item=record, submission__status="PREPARED").delete()
+                        StoreListing.objects.filter(item=record, status__in={"DRAFT", "ACTIVE", "PAUSED", "ERROR"}).update(status="ENDED")
+                    else:
+                        SubmissionTube.objects.filter(tube=record, submission__status="PREPARED").delete()
+                        StoreListing.objects.filter(tube=record, status__in={"DRAFT", "ACTIVE", "PAUSED", "ERROR"}).update(status="ENDED")
+                    record.status = status
+                    if note:
+                        record.notes = (record.notes + "\n" + note).strip()
+                    record.save(update_fields=["status", "notes"])
+                    moved += 1
+                label = "Preparation for Grading" if destination == "prep" else "Returns to Seller"
+                self.message_user(request, f"Moved {moved} record(s) to {label}.", level=messages.SUCCESS)
+                return redirect(request.path)
+
             if destination == "submission":
                 submission_id = (request.POST.get("submission_id") or "").strip()
                 if not submission_id.isdigit():
@@ -253,6 +273,7 @@ class AdminBulkMoveMixin:
                         tube__in=queryset,
                         submission__status__in=ACTIVE_SUBMISSION_STATUSES,
                     ).delete()
+                    queryset.update(status="IN_STOCK")
                 self.message_user(request, f"Returned {len(codes)} record(s) to inventory.", level=messages.SUCCESS)
                 return redirect(request.path)
             elif destination == "store":
@@ -1626,8 +1647,8 @@ class ReportAdmin(admin.ModelAdmin):
 class ContainerAdmin(AdminBulkMoveMixin, PortalBulkActionsMixin, admin.ModelAdmin):
     change_list_template = "admin/portalapp/container/change_list.html"
     list_per_page = 250
-    list_display = ("internal_id","label_link","date_mm","denomination","series","label_text","quantity","cost_basis","ask_price","listing_type","created_at")
-    list_filter = ("listing_type", TubeSaleStatusListFilter)
+    list_display = ("internal_id","label_link","date_mm","denomination","series","label_text","quantity","cost_basis","ask_price","listing_type","status","created_at")
+    list_filter = ("listing_type", "status", TubeSaleStatusListFilter)
     search_fields = ("internal_id","date_mm","denomination","series","label_text","notes")
     fields = (
         "internal_id",
@@ -1639,6 +1660,7 @@ class ContainerAdmin(AdminBulkMoveMixin, PortalBulkActionsMixin, admin.ModelAdmi
         "cost_basis",
         "ask_price",
         "listing_type",
+        "status",
         "notes",
         "created_at",
     )
@@ -1649,23 +1671,16 @@ class ContainerAdmin(AdminBulkMoveMixin, PortalBulkActionsMixin, admin.ModelAdmi
         extra_context = extra_context or {}
         extra_context["bulk_upload_url"] = reverse("admin:portalapp_container_bulk_upload")
         extra_context["bulk_upload_label"] = "Bulk Upload Tubes"
-        selected_status = request.GET.get("sold_status", "")
+        selected_status = request.GET.get("status__exact", "")
+        selected_sale_status = request.GET.get("sold_status", "")
         extra_context["tube_status_tabs"] = [
-            {
-                "label": "All",
-                "url": ".",
-                "active": not selected_status,
-            },
-            {
-                "label": "In Stock",
-                "url": ".?sold_status=in_stock",
-                "active": selected_status == "in_stock",
-            },
-            {
-                "label": "Sold",
-                "url": ".?sold_status=sold",
-                "active": selected_status == "sold",
-            },
+            {"label": "All", "url": ".", "active": not selected_status and not selected_sale_status},
+            {"label": "In Stock", "url": ".?sold_status=in_stock", "active": selected_sale_status == "in_stock"},
+            {"label": "Preparation for Grading", "url": ".?status__exact=PREP_GRADING", "active": selected_status == "PREP_GRADING"},
+            {"label": "At Grading", "url": ".?status__exact=AT_GRADING", "active": selected_status == "AT_GRADING"},
+            {"label": "Return to Seller", "url": ".?status__exact=RETURN_PENDING", "active": selected_status == "RETURN_PENDING"},
+            {"label": "Listed", "url": ".?status__exact=LISTED", "active": selected_status == "LISTED"},
+            {"label": "Sold", "url": ".?sold_status=sold", "active": selected_sale_status == "sold"},
         ]
         return super().changelist_view(request, extra_context=extra_context)
 

@@ -3,16 +3,21 @@
 <div class="card">
   <div class="row" style="justify-content:space-between; align-items:flex-start;">
     <div>
-      <h2 style="margin:0 0 6px 0;">Master Inventory</h2>
-      <div class="small">Search numismatic inventory, tubes, and products by ID, date/mint mark, series, holder, SKU, cert number, or notes.</div>
+      <h2 style="margin:0 0 6px 0;">{{ workspace_title }}</h2>
+      <div class="small">{% if selected_workflow == 'prep' %}Coins and tubes being prepared before a grading submission.{% elif selected_workflow == 'returns' %}Coins and tubes held for return because they did not pass inspection.{% else %}Search numismatic inventory, tubes, and products by ID, date/mint mark, series, holder, SKU, cert number, or notes.{% endif %}</div>
     </div>
     <a class="btn2" href="/admin/portalapp/inventoryitem/add/">Add Item</a>
+  </div>
+  <div class="row" style="margin-top:12px;">
+    <a class="{% if selected_workflow == 'inventory' %}btn{% else %}btn2{% endif %}" href="/inventory/">Inventory</a>
+    <a class="{% if selected_workflow == 'prep' %}btn{% else %}btn2{% endif %}" href="/inventory/?workflow=prep">Preparation for Grading</a>
+    <a class="{% if selected_workflow == 'returns' %}btn{% else %}btn2{% endif %}" href="/inventory/?workflow=returns">Returns to Seller</a>
   </div>
   <div class="row" style="margin-top:12px;">
     {% for value,label in category_tabs %}
     <a
       class="{% if value == selected_category %}btn{% else %}btn2{% endif %}"
-      href="/inventory/?category={{ value }}{% if query %}&q={{ query|urlencode }}{% endif %}{% if selected_status %}&status={{ selected_status }}{% endif %}{% if selected_holder %}&holder={{ selected_holder|urlencode }}{% endif %}"
+      href="/inventory/?{% if selected_workflow != 'inventory' %}workflow={{ selected_workflow }}&{% endif %}category={{ value }}{% if query %}&q={{ query|urlencode }}{% endif %}{% if selected_status %}&status={{ selected_status }}{% endif %}{% if selected_holder %}&holder={{ selected_holder|urlencode }}{% endif %}"
     >{{ label }}</a>
     {% endfor %}
   </div>
@@ -20,12 +25,13 @@
     {% for value,label in status_tabs %}
     <a
       class="{% if value == selected_status %}btn{% else %}btn2{% endif %}"
-      href="/inventory/?category={{ selected_category }}{% if value %}&status={{ value }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}{% if selected_holder %}&holder={{ selected_holder|urlencode }}{% endif %}"
+      href="/inventory/?{% if selected_workflow != 'inventory' %}workflow={{ selected_workflow }}&{% endif %}category={{ selected_category }}{% if value %}&status={{ value }}{% endif %}{% if query %}&q={{ query|urlencode }}{% endif %}{% if selected_holder %}&holder={{ selected_holder|urlencode }}{% endif %}"
     >{{ label }}</a>
     {% endfor %}
   </div>
   <form method="get" class="row" style="margin-top:12px; align-items:flex-end;">
     <input type="hidden" name="category" value="{{ selected_category }}">
+    <input type="hidden" name="workflow" value="{{ selected_workflow }}">
     <div style="flex:2 1 260px;">
       <label class="small" for="q">Search</label>
       <input id="q" name="q" value="{{ query }}" placeholder="ID-..., TUBE-..., PROD-..., 1889, PCGS, SKU, cert #">
@@ -77,13 +83,20 @@
     <button class="btn" type="submit" name="bulk_action" value="submission">Add Selected to Submission</button>
     <button class="btn" type="submit" name="bulk_action" value="store">List Selected in Store</button>
     <button class="btn2" type="submit" name="bulk_action" value="sale">Add Selected to Sale Batch</button>
+    <div style="flex:1 1 260px;">
+      <label class="small" for="workflow_note">Move note</label>
+      <input id="workflow_note" name="workflow_note" placeholder="Optional reason, return authorization, or prep note">
+    </div>
+    <button class="btn2" type="submit" name="bulk_action" value="prep">Move to Grading Prep</button>
+    <button class="btn2" type="submit" name="bulk_action" value="return">Move to Returns</button>
+    <button class="btn2" type="submit" name="bulk_action" value="inventory">Return to Inventory</button>
   </form>
   <div class="small" style="margin-top:8px;">Select coins or tubes below, then choose one action.</div>
 </div>
 
-{% if selected_category == "all" or selected_category == "numismatic" %}
+{% if selected_category == "all" or selected_category == "numismatic" or selected_category == "raw" %}
 <div class="card">
-  <h3 style="margin:0 0 10px 0;">Numismatic</h3>
+  <h3 style="margin:0 0 10px 0;">{% if selected_category == 'raw' %}Raw{% elif selected_category == 'numismatic' %}Numismatic{% else %}Coins{% endif %}</h3>
   <table>
     <tr>
       <th><input class="select-all" type="checkbox" aria-label="Select all numismatic items"></th>

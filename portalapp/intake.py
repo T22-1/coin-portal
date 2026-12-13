@@ -10,6 +10,7 @@ from django import forms
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.core.exceptions import ValidationError
+from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
@@ -71,6 +72,11 @@ def store_document_upload(batch, upload):
     batch.source_file = ""
     batch.file_hash = fingerprint
     batch.save(update_fields=["source_blob", "source_name", "source_content_type", "source_file", "file_hash"])
+    try:
+        batch.source_file.save(name, ContentFile(payload), save=True)
+    except Exception:
+        # The database copy remains available even if object storage is temporarily down.
+        logger.exception("Could not mirror replacement invoice to object storage for batch %s", batch.pk)
     return name
 
 

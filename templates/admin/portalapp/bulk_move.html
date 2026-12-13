@@ -16,10 +16,16 @@
         <select id="destination" name="destination" required>
           <option value="">Choose destination</option>
           <option value="submission">Submission</option>
+          <option value="prep">Preparation for Grading</option>
+          <option value="return">Return to Seller</option>
           <option value="sale">Sale batch</option>
           <option value="store">Store or show</option>
           <option value="inventory">Inventory</option>
         </select>
+      </div>
+      <div class="form-row">
+        <label for="workflow_note"><strong>Move note</strong></label>
+        <input id="workflow_note" name="workflow_note" placeholder="Optional reason, return authorization, or prep note">
       </div>
       <div class="form-row">
         <label for="store_id"><strong>Store or show</strong></label>

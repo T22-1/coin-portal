@@ -146,6 +146,64 @@ class PortalSmokeTests(TestCase):
         self.assertEqual(StoreListing.objects.get(store=store, tube=tube).quantity, 20)
         self.assertEqual(StoreListing.objects.get(store=store, product=product).quantity, 10)
 
+    def test_inventory_workflow_moves_coins_and_tubes_to_prep_and_returns(self):
+        self.client.force_login(self.user)
+        raw = InventoryItem.objects.create(internal_id="ID-PREP-RAW", holder="RAW")
+        numismatic = InventoryItem.objects.create(internal_id="ID-PREP-NUM", holder="PCGS")
+        tube = Container.objects.create(internal_id="TUBE-PREP-001")
+
+        response = self.client.post(
+            reverse("inventory_bulk_move"),
+            {
+                "bulk_action": "prep",
+                "workflow_note": "Photograph before NGC submission",
+                "selected_records": [
+                    f"item:{raw.internal_id}",
+                    f"item:{numismatic.internal_id}",
+                    f"tube:{tube.internal_id}",
+                ],
+            },
+        )
+
+        self.assertRedirects(response, f"{reverse('inventory_master_list')}?workflow=prep")
+        raw.refresh_from_db()
+        numismatic.refresh_from_db()
+        tube.refresh_from_db()
+        self.assertEqual({raw.status, numismatic.status, tube.status}, {"PREP_GRADING"})
+        self.assertIn("Photograph before NGC", raw.notes)
+        prep_page = self.client.get(reverse("inventory_master_list"), {"workflow": "prep"})
+        self.assertContains(prep_page, raw.internal_id)
+        self.assertContains(prep_page, numismatic.internal_id)
+        self.assertContains(prep_page, tube.internal_id)
+
+        response = self.client.post(
+            reverse("inventory_bulk_move"),
+            {
+                "bulk_action": "return",
+                "workflow_note": "Failed in-hand inspection",
+                "selected_records": [f"item:{raw.internal_id}", f"tube:{tube.internal_id}"],
+            },
+        )
+        self.assertRedirects(response, f"{reverse('inventory_master_list')}?workflow=returns")
+        raw.refresh_from_db()
+        tube.refresh_from_db()
+        self.assertEqual(raw.status, "RETURN_PENDING")
+        self.assertEqual(tube.status, "RETURN_PENDING")
+        self.assertIn("Failed in-hand inspection", tube.notes)
+
+    def test_inventory_page_separates_raw_and_numismatic_categories(self):
+        self.client.force_login(self.user)
+        raw = InventoryItem.objects.create(internal_id="ID-RAW-FOLDER", holder="RAW")
+        slab = InventoryItem.objects.create(internal_id="ID-NUM-FOLDER", holder="NGC")
+
+        raw_page = self.client.get(reverse("inventory_master_list"), {"category": "raw"})
+        numismatic_page = self.client.get(reverse("inventory_master_list"), {"category": "numismatic"})
+
+        self.assertContains(raw_page, raw.internal_id)
+        self.assertNotContains(raw_page, slab.internal_id)
+        self.assertContains(numismatic_page, slab.internal_id)
+        self.assertNotContains(numismatic_page, raw.internal_id)
+
     def test_show_listing_updates_physical_location(self):
         self.client.force_login(self.user)
         location = Location.objects.create(name="FUN Booth 412")
@@ -193,6 +251,29 @@ class PortalSmokeTests(TestCase):
         self.assertEqual(sold_listing.status, "SOLD")
         self.assertEqual(other_listing.status, "ENDED")
         self.assertEqual(item.status, "SOLD")
+
+    def test_ebay_sale_marks_tube_sold_and_keeps_order_number(self):
+        self.client.force_login(self.user)
+        store = Store.objects.create(name="Primary eBay", store_type="EBAY")
+        tube = Container.objects.create(internal_id="TUBE-EBAY-SOLD", ask_price=Decimal("225.00"))
+        session = self.client.session
+        session["sale_batch"] = [tube.internal_id]
+        session.save()
+
+        self.client.post(
+            reverse("sale_complete"),
+            {
+                "store_id": store.id,
+                "external_order_id": "EBAY-ORDER-7788",
+                f"price_{tube.internal_id}": "210.00",
+            },
+        )
+
+        tube.refresh_from_db()
+        sale = Sale.objects.get(external_order_id="EBAY-ORDER-7788")
+        self.assertEqual(tube.status, "SOLD")
+        self.assertEqual(sale.store, store)
+        self.assertEqual(sale.tube_lines.get().sold_price, Decimal("210.00"))
 
     def test_admin_bulk_move_lists_inventory_in_store(self):
         self.client.force_login(self.user)

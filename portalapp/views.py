@@ -156,7 +156,7 @@ def _ensure_container_table_shape() -> None:
 
     missing_fields = [
         field_name
-        for field_name in ("date_mm", "denomination", "series", "cost_basis", "listing_type")
+        for field_name in ("date_mm", "denomination", "series", "cost_basis", "listing_type", "status")
         if Container._meta.get_field(field_name).column not in columns
     ]
     if not missing_fields:
@@ -268,8 +268,8 @@ def _list_codes_in_store(store: Store, codes: list[str]) -> tuple[int, int, list
         elif code.startswith("TUBE-"):
             record = Container.objects.filter(internal_id__iexact=code).first()
             field_name = "tube"
-            if record and record.sale_lines.exists():
-                warnings.append(f"{code} has already been sold and cannot be listed.")
+            if record and record.status not in SELLABLE_STATUSES:
+                warnings.append(f"{code} is {record.get_status_display()} and cannot be listed.")
                 continue
         else:
             record = Product.objects.filter(Q(internal_id__iexact=code) | Q(sku__iexact=code)).first()
@@ -308,6 +308,9 @@ def _list_codes_in_store(store: Store, codes: list[str]) -> tuple[int, int, list
                 record.location = store.location
                 record.save(update_fields=["location"])
         if isinstance(record, InventoryItem) and record.status == "IN_STOCK":
+            record.status = "LISTED"
+            record.save(update_fields=["status"])
+        if isinstance(record, Container) and record.status == "IN_STOCK":
             record.status = "LISTED"
             record.save(update_fields=["status"])
     return added, updated, warnings
@@ -763,12 +766,29 @@ def inventory_master_list(request: HttpRequest):
     status = (request.GET.get("status") or "").strip()
     holder = (request.GET.get("holder") or "").strip()
     category = (request.GET.get("category") or "all").strip().lower()
-    if category not in {"all", "numismatic", "tubes", "products"}:
+    workflow = (request.GET.get("workflow") or "inventory").strip().lower()
+    if category not in {"all", "numismatic", "raw", "tubes", "products"}:
         category = "all"
+    if workflow not in {"inventory", "prep", "returns"}:
+        workflow = "inventory"
 
     items = InventoryItem.objects.select_related("location").order_by("-created_at", "internal_id")
     tubes = Container.objects.order_by("-created_at", "internal_id")
     products = Product.objects.select_related("location").order_by("name", "internal_id")
+
+    if workflow == "prep":
+        items = items.filter(status="PREP_GRADING")
+        tubes = tubes.filter(status="PREP_GRADING")
+        products = products.none()
+    elif workflow == "returns":
+        items = items.filter(status="RETURN_PENDING")
+        tubes = tubes.filter(status="RETURN_PENDING")
+        products = products.none()
+
+    if category == "numismatic":
+        items = items.exclude(holder__iexact="RAW")
+    elif category == "raw":
+        items = items.filter(holder__iexact="RAW")
 
     if query:
         items = items.filter(
@@ -798,6 +818,8 @@ def inventory_master_list(request: HttpRequest):
         )
     if status:
         items = items.filter(status=status)
+        if status in dict(Container._meta.get_field("status").choices):
+            tubes = tubes.filter(status=status)
     if holder:
         items = items.filter(holder__iexact=holder)
 
@@ -805,7 +827,7 @@ def inventory_master_list(request: HttpRequest):
     tube_rows = [
         {
             "tube": tube,
-            "status": "Sold" if tube.id in sold_tube_ids else "In Stock",
+            "status": "Sold" if tube.id in sold_tube_ids else tube.get_status_display(),
             "location": "",
         }
         for tube in tubes[:250]
@@ -821,9 +843,11 @@ def inventory_master_list(request: HttpRequest):
     category_tabs = [
         ("all", "All Inventory"),
         ("numismatic", "Numismatic"),
+        ("raw", "Raw"),
         ("tubes", "Tubes"),
-        ("products", "Products"),
     ]
+    if workflow == "inventory":
+        category_tabs.append(("products", "Products"))
     return render(
         request,
         "inventory_master_list.html",
@@ -835,6 +859,8 @@ def inventory_master_list(request: HttpRequest):
             "selected_category": category,
             "selected_status": status,
             "selected_holder": holder,
+            "selected_workflow": workflow,
+            "workspace_title": {"inventory": "Master Inventory", "prep": "Preparation for Grading", "returns": "Returns to Seller"}[workflow],
             "category_tabs": category_tabs,
             "status_choices": InventoryItem.STATUS_CHOICES,
             "status_tabs": [("", "All")] + list(InventoryItem.STATUS_CHOICES),
@@ -1061,6 +1087,45 @@ def inventory_bulk_move(request: HttpRequest):
     item_codes = [value.split(":", 1)[1] for value in selections if value.startswith("item:")]
     tube_codes = [value.split(":", 1)[1] for value in selections if value.startswith("tube:")]
     product_codes = [value.split(":", 1)[1] for value in selections if value.startswith("product:")]
+    workflow_note = (request.POST.get("workflow_note") or "").strip()
+
+    if action in {"prep", "return", "inventory"}:
+        target_status = {"prep": "PREP_GRADING", "return": "RETURN_PENDING", "inventory": "IN_STOCK"}[action]
+        items = list(InventoryItem.objects.filter(internal_id__in=item_codes).exclude(status="SOLD"))
+        tubes = list(Container.objects.filter(internal_id__in=tube_codes).exclude(status="SOLD"))
+        moved = 0
+        with transaction.atomic():
+            for item in items:
+                if SubmissionItem.objects.filter(item=item, submission__status__in=ACTIVE_SUBMISSION_STATUSES).exclude(
+                    submission__status="PREPARED"
+                ).exists():
+                    messages.warning(request, f"{item.internal_id} is on an active submission and was not moved.")
+                    continue
+                SubmissionItem.objects.filter(item=item, submission__status="PREPARED").delete()
+                item.status = target_status
+                if workflow_note:
+                    item.notes = (item.notes + "\n" + workflow_note).strip()
+                item.save(update_fields=["status", "notes"])
+                if action in {"prep", "return"}:
+                    _close_store_listings_after_sale(item=item)
+                moved += 1
+            for tube in tubes:
+                if SubmissionTube.objects.filter(tube=tube, submission__status__in=ACTIVE_SUBMISSION_STATUSES).exclude(
+                    submission__status="PREPARED"
+                ).exists():
+                    messages.warning(request, f"{tube.internal_id} is on an active submission and was not moved.")
+                    continue
+                SubmissionTube.objects.filter(tube=tube, submission__status="PREPARED").delete()
+                tube.status = target_status
+                if workflow_note:
+                    tube.notes = (tube.notes + "\n" + workflow_note).strip()
+                tube.save(update_fields=["status", "notes"])
+                if action in {"prep", "return"}:
+                    _close_store_listings_after_sale(tube=tube)
+                moved += 1
+        destination = {"prep": "Preparation for Grading", "return": "Returns to Seller", "inventory": "Inventory"}[action]
+        messages.success(request, f"Moved {moved} selected record(s) to {destination}.")
+        return redirect(f"{reverse('inventory_master_list')}?workflow={ {'prep': 'prep', 'return': 'returns', 'inventory': 'inventory'}[action] }")
 
     if action == "labels":
         items_by_code = InventoryItem.objects.in_bulk(item_codes, field_name="internal_id")
@@ -1080,7 +1145,7 @@ def inventory_bulk_move(request: HttpRequest):
             internal_id__in=item_codes,
             status__in=SELLABLE_STATUSES,
         ).values_list("internal_id", flat=True)
-        valid_tubes = Container.objects.filter(internal_id__in=tube_codes).values_list("internal_id", flat=True)
+        valid_tubes = Container.objects.filter(internal_id__in=tube_codes, status__in=SELLABLE_STATUSES).values_list("internal_id", flat=True)
         added_codes = list(valid_items) + list(valid_tubes)
         for code in added_codes:
             if code not in batch:
@@ -1179,8 +1244,11 @@ def sale_add_scan(request: HttpRequest):
             elif code not in batch:
                 batch.append(code)
     elif code_type == "tube" and code:
-        if not Container.objects.filter(internal_id=code).exists():
+        tube = Container.objects.filter(internal_id=code).first()
+        if not tube:
             messages.warning(request, f"{code} was not found.")
+        elif tube.status not in SELLABLE_STATUSES:
+            messages.warning(request, f"{code} is {tube.get_status_display()} and cannot be added to a sale.")
         elif code not in batch:
             batch.append(code)
     else:
@@ -1280,7 +1348,12 @@ def sale_complete(request: HttpRequest):
             except Container.DoesNotExist:
                 continue
             sold_price = _sale_price_from_request(request, code, tube.ask_price)
+            if tube.status not in SELLABLE_STATUSES:
+                messages.warning(request, f"{code} is {tube.get_status_display()} and was not sold.")
+                continue
             SaleTube.objects.create(sale=sale, tube=tube, sold_price=sold_price)
+            tube.status = "SOLD"
+            tube.save(update_fields=["status"])
             _close_store_listings_after_sale(tube=tube, sold_store=store)
 
     request.session["sale_batch"] = []
@@ -1838,6 +1911,8 @@ def _add_codes_to_submission(submission: Submission, codes: list[str]) -> tuple[
                     tube=tube,
                     declared_value=tube.cost_basis or tube.ask_price,
                 )
+            tube.status = "AT_GRADING"
+            tube.save(update_fields=["status"])
             added += 1
             continue
 
@@ -1943,6 +2018,9 @@ def submission_bulk_move(request: HttpRequest, submission_id: int):
         for line in tube_lines:
             if line.tube.internal_id not in batch:
                 batch.append(line.tube.internal_id)
+            if line.tube.status == "AT_GRADING":
+                line.tube.status = "IN_STOCK"
+                line.tube.save(update_fields=["status"])
         SubmissionItem.objects.filter(id__in=[line.id for line in item_lines]).delete()
         SubmissionTube.objects.filter(id__in=[line.id for line in tube_lines]).delete()
         request.session["sale_batch"] = batch
@@ -1989,6 +2067,10 @@ def submission_bulk_move(request: HttpRequest, submission_id: int):
             if not SubmissionItem.objects.filter(item=line.item).exists() and line.item.status == "AT_GRADING":
                 line.item.status = "IN_STOCK"
                 line.item.save(update_fields=["status"])
+        for line in tube_lines:
+            if not SubmissionTube.objects.filter(tube=line.tube).exists() and line.tube.status == "AT_GRADING":
+                line.tube.status = "IN_STOCK"
+                line.tube.save(update_fields=["status"])
         messages.success(request, f"Returned {len(item_lines) + len(tube_lines)} record(s) to inventory.")
         return redirect("inventory_master_list")
 
