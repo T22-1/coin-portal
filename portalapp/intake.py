@@ -10,6 +10,7 @@ from django import forms
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
@@ -21,7 +22,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_POST
 from django.views.decorators.clickjacking import xframe_options_sameorigin
 
-from .intake_parser import EXTENSIONS, read_purchase
+from .intake_parser import EXTENSIONS, read_purchase, rows_from_manual_text
 from .models import IncomingInventoryBatch as Batch, IncomingInventoryLine as Line
 from .models import InventoryItem, Container, Product, series_for_coin
 
@@ -71,6 +72,31 @@ def store_document_upload(batch, upload):
     batch.file_hash = fingerprint
     batch.save(update_fields=["source_blob", "source_name", "source_content_type", "source_file", "file_hash"])
     return name
+
+
+def stored_document_upload(batch):
+    """Return the attached invoice as an upload-like object for a safe retry."""
+    name = batch.source_name or (Path(batch.source_file.name).name if batch.source_file else "invoice")
+    if batch.source_blob:
+        payload = bytes(batch.source_blob)
+    elif batch.source_file:
+        try:
+            with batch.source_file.open("rb") as source:
+                payload = source.read()
+        except (FileNotFoundError, OSError) as exc:
+            raise ValidationError("The attached invoice is unavailable. Replace it, then try again.") from exc
+    else:
+        raise ValidationError("Attach an invoice before asking the reader to try again.")
+    return SimpleUploadedFile(name, payload, content_type=batch.source_content_type or None)
+
+
+def clean_extracted_rows(rows):
+    for row in rows:
+        for field in ("cost_basis", "ask_price"):
+            value = row.get(field)
+            if value is not None and (not value.is_finite() or value < 0 or value >= Decimal("10000000000")):
+                row[field] = None
+    return rows
 
 
 def batch_redirect(batch, anchor=""):
@@ -217,11 +243,7 @@ def incoming_inventory_upload(request):
             batch.refresh_from_db()
             note += " Metadata needs review: " + form.errors.as_text()
         with transaction.atomic():
-            for row in rows:
-                for field in ("cost_basis", "ask_price"):
-                    value = row.get(field)
-                    if value is not None and (not value.is_finite() or value < 0 or value >= Decimal("10000000000")):
-                        row[field] = None
+            for row in clean_extracted_rows(rows):
                 Line.objects.create(batch=batch, **row)
             batch.source_text = text
             batch.parser_notes = note
@@ -406,6 +428,52 @@ def incoming_inventory_batch(request, batch_id):
                     messages.error(request, document_error)
             elif document_error:
                 pass
+            elif action == "reparse":
+                if frozen:
+                    messages.error(request, "This purchase already created inventory, so its draft rows cannot be replaced.")
+                else:
+                    try:
+                        upload = stored_document_upload(batch)
+                        text, extracted, metadata, note = read_purchase(upload)
+                    except Exception as exc:
+                        logger.exception("Invoice reread failed for batch %s", batch.pk)
+                        message = "; ".join(exc.messages) if isinstance(exc, ValidationError) else ""
+                        messages.error(request, message or "The invoice reader could not finish. Your existing drafts were not changed.")
+                    else:
+                        if not extracted:
+                            batch.source_text = text
+                            batch.parser_notes = note + " No item rows were found; use the manual item tools below."
+                            batch.save(update_fields=["source_text", "parser_notes"])
+                            messages.warning(request, "No items were found. Your existing drafts were kept; use the manual item tools below.")
+                        else:
+                            pending.delete()
+                            for extracted_row in clean_extracted_rows(extracted):
+                                Line.objects.create(batch=batch, **extracted_row)
+                            batch.source_text = text
+                            batch.parser_notes = note
+                            batch.save(update_fields=["source_text", "parser_notes"])
+                            messages.success(request, f"Read the invoice again and created {len(extracted)} new draft item(s).")
+                        return batch_redirect(batch, "review-quality-check")
+            elif action == "quick_add":
+                manual_text = request.POST.get("manual_lines", "")
+                manual_rows = rows_from_manual_text(manual_text)
+                if not manual_rows:
+                    messages.error(request, "Enter at least one item. Put each item on its own line.")
+                elif frozen:
+                    messages.error(request, "All purchase rows must be added before the first approval.")
+                else:
+                    for manual_row in clean_extracted_rows(manual_rows):
+                        manual_row["review_notes"] = "Added manually. Confirm the destination, quantity, and total row cost."
+                        Line.objects.create(batch=batch, **manual_row)
+                    messages.success(request, f"Created {len(manual_rows)} editable draft item(s).")
+                    return batch_redirect(batch, "review-quality-check")
+            elif action == "add_blank":
+                if frozen:
+                    messages.error(request, "All purchase rows must be added before the first approval.")
+                else:
+                    Line.objects.create(batch=batch, review_notes="Added manually. Confirm every field before marking ready.")
+                    messages.success(request, "Added a blank draft item.")
+                    return batch_redirect(batch, "review-quality-check")
             elif action == "save_purchase":
                 if batch.stage == "ARCHIVED":
                     messages.error(request, "Reopen this archived purchase before making changes.")
@@ -458,7 +526,7 @@ def incoming_inventory_batch(request, batch_id):
                         elif action == "import":
                             try:
                                 with transaction.atomic():
-                                    if batch.stage != "QC":
+                                    if batch.stage == "REVIEW":
                                         batch.stage = "QC"
                                         batch.save(update_fields=["stage"])
                                     selected = {str(row.instance.pk) for row in rows if row.cleaned_data.get("selected")}

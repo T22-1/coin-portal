@@ -11,7 +11,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from .intake import LineForm
-from .intake_parser import read_purchase
+from .intake_parser import read_purchase, rows_from_manual_text
 from .models import IncomingInventoryBatch as Batch, IncomingInventoryLine as Line, InventoryItem, Container, Product
 
 
@@ -362,3 +362,69 @@ class IntakeTests(TestCase):
         self.assertIn("Local extraction", batch.parser_notes)
         self.assertTrue(batch.source_file.storage.exists(batch.source_file.name))
         self.assertFalse(Container.objects.exists())
+
+    def test_ai_receives_original_pdf_layout_even_when_text_is_extractable(self):
+        from reportlab.pdfgen.canvas import Canvas
+        out = BytesIO()
+        pdf = Canvas(out)
+        pdf.drawString(40, 700, "1943-D 1c Lincoln Cent roll $30.00")
+        pdf.save()
+        payload = {"items": [{"raw_description": "1943-D roll", "destination": "TUBES",
+                              "date_mm": "1943-D", "denomination": "1c", "quantity": 1,
+                              "cost_basis": "30"}]}
+
+        def response(*args, **kwargs):
+            return BytesIO(json.dumps({"output_text": json.dumps(payload)}).encode())
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test"}), patch("urllib.request.urlopen", side_effect=response) as api:
+            _, rows, _, note = read_purchase(SimpleUploadedFile("invoice.pdf", out.getvalue()))
+
+        self.assertEqual(len(rows), 1)
+        self.assertIn("AI", note)
+        request_body = json.loads(api.call_args.args[0].data)
+        content = request_body["input"][0]["content"]
+        self.assertTrue(any(part.get("type") == "input_file" for part in content))
+
+    def test_reread_replaces_drafts_only_after_success(self):
+        old = self.line(raw_description="Bad extraction")
+        self.batch.source_blob = b"invoice"
+        self.batch.source_name = "invoice.png"
+        self.batch.source_content_type = "image/png"
+        self.batch.save()
+        extracted = rows_from_manual_text("1881-S Morgan dollar PCGS MS64 $95")
+
+        with patch("portalapp.intake.read_purchase", return_value=("text", extracted, {}, "Invoice read with AI.")):
+            response = self.client.post(reverse("incoming_inventory_batch", args=[self.batch.pk]), {"action": "reparse"})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Line.objects.filter(pk=old.pk).exists())
+        self.assertEqual(self.batch.lines.count(), 1)
+        self.assertIn("1881-S", self.batch.lines.get().raw_description)
+
+    def test_failed_reread_keeps_existing_drafts(self):
+        old = self.line(raw_description="Keep this draft")
+        self.batch.source_blob = b"invoice"
+        self.batch.source_name = "invoice.png"
+        self.batch.save()
+
+        with patch("portalapp.intake.read_purchase", return_value=("", [], {}, "Reader found no items.")):
+            response = self.client.post(reverse("incoming_inventory_batch", args=[self.batch.pk]), {"action": "reparse"})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(Line.objects.filter(pk=old.pk).exists())
+
+        with patch("portalapp.intake.read_purchase", side_effect=RuntimeError("reader failure")):
+            response = self.client.post(reverse("incoming_inventory_batch", args=[self.batch.pk]), {"action": "reparse"})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Your existing drafts were not changed")
+        self.assertTrue(Line.objects.filter(pk=old.pk).exists())
+
+    def test_manual_paste_creates_editable_draft_per_line(self):
+        response = self.client.post(reverse("incoming_inventory_batch", args=[self.batch.pk]), {
+            "action": "quick_add",
+            "manual_lines": "1943-D Lincoln cent roll $30\n1881-S Morgan dollar PCGS MS64 $95",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(self.batch.lines.count(), 2)
+        self.assertTrue(all(line.needs_review for line in self.batch.lines.all()))

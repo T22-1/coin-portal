@@ -2,6 +2,7 @@
 import base64
 import csv
 import json
+import logging
 import os
 import re
 import urllib.request
@@ -14,6 +15,67 @@ from .models import series_for_coin
 
 EXTENSIONS = {".pdf", ".csv", ".tsv", ".txt", ".xlsx", ".png", ".jpg", ".jpeg", ".webp"}
 IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
+logger = logging.getLogger(__name__)
+
+
+def _prepare_rows(parsed, used_ai=False):
+    """Normalize untrusted reader output into safe incoming-inventory drafts."""
+    if len(parsed.get("items", [])) > 500:
+        raise ValueError("Document contains more than 500 rows; split the document into smaller uploads.")
+    result = []
+    for source in parsed.get("items", [])[:500]:
+        if not isinstance(source, dict):
+            continue
+        try:
+            row = _normalize_row(source)
+        except (ValueError, TypeError):
+            continue
+        description = row["raw_description"]
+        roll = bool(re.search(r"\b(rolls?|tubes?)\b", description, re.I))
+        destination = source.get("destination") or ("TUBES" if roll else "NUMISMATIC" if row["holder"] not in {"", "RAW"} else "RAW")
+        row["destination"] = destination if destination in {"TUBES", "RAW", "NUMISMATIC", "PRODUCTS"} else "RAW"
+        match = re.search(r"\b(\d+)\s+(?:rolls?|tubes?)\b", description, re.I)
+        try:
+            row["quantity"] = max(1, min(10000, int(source.get("quantity") or (match.group(1) if match else 1))))
+        except (TypeError, ValueError):
+            row["quantity"] = 1
+        try:
+            row["coins_per_roll"] = int(source.get("coins_per_roll") or 0) or None
+            if row["coins_per_roll"] is not None and not 1 <= row["coins_per_roll"] <= 10000:
+                row["coins_per_roll"] = None
+        except (ValueError, TypeError):
+            row["coins_per_roll"] = None
+        row["ask_price"] = None
+        row["needs_review"] = True
+        row["review_notes"] = str(source.get("review_notes") or "Confirm quantity and total merchandise cost.")
+        if not row["series"] or (not used_ai and not source.get("_explicit_series")):
+            row["series"] = series_for_coin(row["date_mm"], row["denomination"]) or row["series"]
+        mixed = re.search(r"\b(\d{4})\s*[- ]?P\s*[,/]+\s*D\s*[,/]+\s*S\b", description, re.I)
+        if roll and mixed and row["quantity"] == 3:
+            cost = row["cost_basis"]
+            part = (cost / 3).quantize(Decimal("0.01")) if cost is not None and cost.is_finite() else None
+            for index, mint in enumerate(("P", "D", "S")):
+                split = dict(row, date_mm=f"{mixed.group(1)}-{mint}", quantity=1,
+                             cost_basis=(cost - 2 * part if index == 2 else part) if part is not None else None,
+                             review_notes="Mixed-mint set split into one roll per mint. Confirm contents and cost allocation.")
+                result.append(split)
+            continue
+        result.append(row)
+    return result
+
+
+def rows_from_manual_text(text):
+    """Turn one-item-per-line text into editable drafts without dropping any line."""
+    items = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parsed = _parse_locally("manual.txt", line)
+        source = parsed[0] if parsed else {"raw_description": line}
+        source["raw_description"] = source.get("raw_description") or line
+        items.append(source)
+    return _prepare_rows({"items": items}, used_ai=False)
 
 
 def read_purchase(file):
@@ -49,7 +111,9 @@ def read_purchase(file):
             "Do not set retail/ask prices from purchase prices. Return JSON only."
         )
         content = [{"type": "input_text", "text": prompt}]
-        if suffix in IMAGES or (suffix == ".pdf" and not text.strip()):
+        # PDFs are always sent as files so the model can use columns, rows, and page
+        # layout. Flattened PDF text loses exactly the structure invoices depend on.
+        if suffix in IMAGES or suffix == ".pdf":
             mime = "application/pdf" if suffix == ".pdf" else "image/" + ("jpeg" if suffix in {".jpg", ".jpeg"} else suffix[1:])
             encoded = f"data:{mime};base64," + base64.b64encode(data).decode()
             content.append({"type": "input_file", "filename": Path(file.name).name, "file_data": encoded}
@@ -72,13 +136,16 @@ def read_purchase(file):
             candidate = json.loads(output)
             if isinstance(candidate, dict) and isinstance(candidate.get("items"), list):
                 parsed = candidate
-        except (OSError, ValueError, TypeError):
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("AI invoice extraction failed for %s (%s)", Path(file.name).name, type(exc).__name__)
 
     used_ai = parsed is not None
-    note = "AI extraction. Confirm quantities, costs, and destinations."
+    note = "Invoice read with AI. Confirm quantities, total row costs, and destinations before adding anything."
     if parsed is None:
-        note = "Local extraction. Confirm every row; images/scanned PDFs require AI configuration or manual entry."
+        if os.getenv("OPENAI_API_KEY"):
+            note = "The AI reader could not finish. Local extraction was used; confirm every field or read the invoice again."
+        else:
+            note = "The AI invoice reader is not configured. Local extraction was used; scanned files need manual entry."
         rows = _parse_locally("invoice.csv" if suffix == ".xlsx" else file.name, text)
         # Preserve quantity and line-total columns without requiring a specific export layout.
         if suffix in {".csv", ".tsv", ".xlsx"}:
@@ -105,46 +172,4 @@ def read_purchase(file):
             if match:
                 parsed[field] = match.group(1)
 
-    if len(parsed.get("items", [])) > 500:
-        raise ValueError("Document contains more than 500 rows; split the document into smaller uploads.")
-    result = []
-    for source in parsed.get("items", [])[:500]:
-        if not isinstance(source, dict):
-            continue
-        try:
-            row = _normalize_row(source)
-        except (ValueError, TypeError):
-            continue
-        description = row["raw_description"]
-        roll = bool(re.search(r"\b(rolls?|tubes?)\b", description, re.I))
-        destination = source.get("destination") or ("TUBES" if roll else "NUMISMATIC" if row["holder"] not in {"", "RAW"} else "RAW")
-        row["destination"] = destination if destination in {"TUBES", "RAW", "NUMISMATIC", "PRODUCTS"} else "RAW"
-        match = re.search(r"\b(\d+)\s+(?:rolls?|tubes?)\b", description, re.I)
-        try:
-            row["quantity"] = max(1, min(10000, int(source.get("quantity") or (match.group(1) if match else 1))))
-        except (TypeError, ValueError):
-            row["quantity"] = 1
-        try:
-            row["coins_per_roll"] = int(source.get("coins_per_roll") or 0) or None
-            if row["coins_per_roll"] is not None and not 1 <= row["coins_per_roll"] <= 10000:
-                row["coins_per_roll"] = None
-        except (ValueError, TypeError):
-            row["coins_per_roll"] = None
-        row["ask_price"] = None
-        row["needs_review"] = True
-        row["review_notes"] = str(source.get("review_notes") or "Confirm quantity and total merchandise cost.")
-        # Prefer explicit series text over date inference at overlapping series years.
-        if not row["series"] or (not used_ai and not source.get("_explicit_series")):
-            row["series"] = series_for_coin(row["date_mm"], row["denomination"]) or row["series"]
-        mixed = re.search(r"\b(\d{4})\s*[- ]?P\s*[,/]+\s*D\s*[,/]+\s*S\b", description, re.I)
-        if roll and mixed and row["quantity"] == 3:
-            cost = row["cost_basis"]
-            part = (cost / 3).quantize(Decimal("0.01")) if cost is not None and cost.is_finite() else None
-            for index, mint in enumerate(("P", "D", "S")):
-                split = dict(row, date_mm=f"{mixed.group(1)}-{mint}", quantity=1,
-                             cost_basis=(cost - 2 * part if index == 2 else part) if part is not None else None,
-                             review_notes="Mixed-mint set split into one roll per mint. Confirm contents and cost allocation.")
-                result.append(split)
-            continue
-        result.append(row)
-    return text, result, parsed, note
+    return text, _prepare_rows(parsed, used_ai=used_ai), parsed, note
