@@ -141,6 +141,7 @@
           <label class="exclude-toggle">{{ row.excluded }}<span>Do not add this item</span></label>
           {% if row.instance.preview_cost != None %}<span class="allocated-cost">Allocated total ${{ row.instance.preview_cost }}</span>{% endif %}
           {% if not frozen %}<button class="text-button" name="action" value="split:{{ row.instance.pk }}">Split one unit into a new row</button>{% endif %}
+          {% if not frozen %}<button class="text-button danger-text" name="action" value="delete:{{ row.instance.pk }}" formnovalidate onclick="return confirm('Delete this draft item?');">Delete item</button>{% endif %}
         </footer>
       </section>
       {% empty %}

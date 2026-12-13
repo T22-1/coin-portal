@@ -387,6 +387,41 @@ class IntakeTests(TestCase):
         content = request_body["input"][0]["content"]
         self.assertTrue(any(part.get("type") == "input_file" for part in content))
 
+    def test_ai_invoice_date_and_summary_rows_are_not_created_as_items(self):
+        payload = {
+            "purchase_date": "2026-11-03",
+            "items": [
+                {"raw_description": "Invoice Date 11/03/2026", "date_mm": "2026-11-03"},
+                {"raw_description": "Grand Total $125.00", "cost_basis": "125.00"},
+                {"raw_description": "1943-D Lincoln cent roll", "date_mm": "1943-D",
+                 "denomination": "1c", "series": "Lincoln Cent", "destination": "TUBES",
+                 "quantity": 1, "cost_basis": "125.00"},
+            ],
+        }
+
+        def response(*args, **kwargs):
+            return BytesIO(json.dumps({"output_text": json.dumps(payload)}).encode())
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test"}), patch("urllib.request.urlopen", side_effect=response):
+            _, rows, _, _ = read_purchase(SimpleUploadedFile("invoice.png", b"image"))
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["date_mm"], "1943-D")
+
+    def test_unwanted_draft_item_can_be_deleted_without_validating_other_rows(self):
+        unwanted = self.line(raw_description="Invoice Date 11/03/2026", date_mm="2026-11-03",
+                             denomination="", series="", cost_basis=None, checked=False)
+
+        response = self.client.post(
+            reverse("incoming_inventory_batch", args=[self.batch.pk]),
+            {"action": f"delete:{unwanted.pk}"},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(Line.objects.filter(pk=unwanted.pk).exists())
+        page = self.client.get(reverse("incoming_inventory_batch", args=[self.batch.pk]))
+        self.assertNotContains(page, "Invoice Date 11/03/2026")
+
     def test_reread_replaces_drafts_only_after_success(self):
         old = self.line(raw_description="Bad extraction")
         self.batch.source_blob = b"invoice"

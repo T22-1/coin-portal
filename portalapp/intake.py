@@ -480,6 +480,17 @@ def incoming_inventory_batch(request, batch_id):
                     Line.objects.create(batch=batch, review_notes="Added manually. Confirm every field before marking ready.")
                     messages.success(request, "Added a blank draft item.")
                     return batch_redirect(batch, "review-quality-check")
+            elif action and action.startswith("delete:"):
+                if frozen:
+                    messages.error(request, "Draft items cannot be deleted after inventory has been created from this purchase.")
+                else:
+                    line_id = action.split(":", 1)[1]
+                    deleted, _ = pending.filter(pk=line_id).delete() if line_id.isdigit() else (0, {})
+                    if deleted:
+                        messages.success(request, "Deleted the unwanted invoice item.")
+                    else:
+                        messages.warning(request, "That draft item was already removed or could not be found.")
+                    return batch_redirect(batch, "review-quality-check")
             elif action == "save_purchase":
                 if batch.stage == "ARCHIVED":
                     messages.error(request, "Reopen this archived purchase before making changes.")
